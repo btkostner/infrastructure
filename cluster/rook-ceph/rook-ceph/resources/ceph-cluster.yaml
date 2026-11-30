@@ -6,11 +6,13 @@ metadata:
 spec:
   cephConfig:
     global:
+      mon_target_pg_per_osd: "100"
+      mon_max_pg_per_osd: "250"
       mon_warn_on_pool_no_redundancy: "false"
       bluestore_slow_ops_warn_threshold: "10"
       bluestore_slow_ops_warn_lifetime: "86400"
   cephVersion:
-    image: quay.io/ceph/ceph:v20.2.5
+    image: quay.io/ceph/ceph:v21.2.0
   continueUpgradeAfterChecksEvenIfNotHealthy: false
   security:
     cephx:
