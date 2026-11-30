@@ -4,7 +4,7 @@ This cluster uses [Rook Ceph](https://rook.io) to provide distributed storage ac
 
 ## Ceph Cluster
 
-The Ceph cluster is deployed via the `rook-ceph` Helm chart (v1.20.9) in the `rook-ceph` namespace. It uses all available nodes and devices automatically.
+The Ceph cluster runs `quay.io/ceph/ceph:v20.2.5` and is deployed via the `rook-ceph` Helm chart (v1.21.3) in the `rook-ceph` namespace. It uses all available nodes and devices automatically.
 
 | Component      | Count              | Resources                |
 | -------------- | ------------------ | ------------------------ |
