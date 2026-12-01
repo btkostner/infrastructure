@@ -50,7 +50,14 @@ data:
 
     caching:
       minTime: 5m
-      maxTime: 30m
+      maxTime: 0
+      prefetching: true
+      prefetchExpires: 2h
+      prefetchThreshold: 5
+
+    redis:
+      address: blocky-valkey.networking.svc.cluster.local:6379
+      required: false
 
     prometheus:
       enable: true

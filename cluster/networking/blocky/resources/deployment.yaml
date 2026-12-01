@@ -33,7 +33,7 @@ spec:
                     app: blocky
       containers:
         - name: blocky
-          image: ghcr.io/0xerr0r/blocky:v0.35.0
+          image: ghcr.io/0xerr0r/blocky:v0.37.0
           imagePullPolicy: IfNotPresent
           args:
             - --config
