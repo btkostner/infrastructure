@@ -8,8 +8,10 @@ namespace: networking
 resources:
   - ./resources/configmap-config.yaml
   - ./resources/deployment.yaml
+  - ./resources/deployment-valkey.yaml
   - ./resources/grafana-dashboard.yaml
   - ./resources/poddisruptionbudget.yaml
   - ./resources/service-dns.yaml
   - ./resources/service-metrics.yaml
+  - ./resources/service-valkey.yaml
   - ./resources/servicemonitor.yaml
