@@ -15,7 +15,7 @@ The Ceph cluster runs `quay.io/ceph/ceph:v21.2.0` (Umbrella) and is deployed via
 Key features enabled:
 
 - **Dashboard** — accessible via HTTP route for cluster monitoring
-- **Monitoring** — Prometheus metrics are exported; the chart's `monitoring.enabled` value also generates the namespace-scoped ServiceMonitor RBAC used by the operator.
+- **Monitoring** — Prometheus metrics are exported; the chart's `monitoring.enabled` value also generates the namespace-scoped ServiceMonitor RBAC used by the operator. Rook alone owns the manager ServiceMonitor, preserving its `cluster=rook-ceph` relabeling required by the Ceph dashboards; do not add a duplicate Git-managed monitor.
 - **Disk prediction** — the `diskprediction_local` module is enabled for drive health forecasting
 - **PG autoscaler** — automatically tunes placement group counts
 - **CSI read affinity** — reads are served from the closest OSD based on topology
