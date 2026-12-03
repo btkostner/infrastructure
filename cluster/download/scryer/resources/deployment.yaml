@@ -23,7 +23,7 @@ spec:
         fsGroup: 1000
       containers:
         - name: scryer
-          image: ghcr.io/scryer-media/scryer:0.22.4
+          image: ghcr.io/scryer-media/scryer:0.23.3
           imagePullPolicy: Always
           ports:
             - containerPort: 8080

@@ -83,7 +83,7 @@ spec:
               mountPath: /dev/net/tun
       containers:
         - name: dispatcharr
-          image: ghcr.io/dispatcharr/dispatcharr:0.33.0
+          image: ghcr.io/dispatcharr/dispatcharr:0.34.1
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 9191

@@ -7,7 +7,7 @@ controllers:
     containers:
       main:
         image:
-          tag: v3.3.4
+          tag: v3.4.1
         resources:
           requests:
             gpu.intel.com/i915: 1
@@ -34,7 +34,9 @@ machine-learning:
       containers:
         main:
           image:
-            tag: v3.3.4-openvino
+            tag: v3.4.1-openvino
+          env:
+            MACHINE_LEARNING_MODEL_REVISION: v2
           resources:
             requests:
               gpu.intel.com/i915: 1
@@ -48,3 +50,9 @@ immich:
 
 valkey:
   enabled: true
+  controllers:
+    main:
+      containers:
+        main:
+          image:
+            tag: 9.2.1-alpine@sha256:3ad5a213cb1bc2fd4a113c89b6248a88655a6bf1dda69519d04e03cd3e3d2742
