@@ -18,6 +18,10 @@ spec:
       labels:
         app: weaver
     spec:
+      dnsPolicy: None
+      dnsConfig:
+        nameservers:
+          - 192.168.3.61
       nodeSelector:
         feature.node.kubernetes.io/storage-nonrotationaldisk: "true"
       automountServiceAccountToken: false

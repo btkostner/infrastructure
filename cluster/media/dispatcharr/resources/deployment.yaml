@@ -21,7 +21,7 @@ spec:
       dnsPolicy: None
       dnsConfig:
         nameservers:
-          - 127.0.0.1
+          - 192.168.3.61
       initContainers:
         - name: gluetun
           image: ghcr.io/qdm12/gluetun:v3.41.3
@@ -39,12 +39,16 @@ spec:
               value: mullvad
             - name: VPN_TYPE
               value: wireguard
-            - name: FIREWALL
+            - name: FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT
               value: "on"
             - name: FIREWALL_INPUT_PORTS
               value: "9191"
             - name: FIREWALL_OUTBOUND_SUBNETS
-              value: 10.244.0.0/16,10.96.0.0/12
+              value: 10.244.0.0/16,10.96.0.0/12,192.168.3.61/32
+            - name: DNS_SERVER
+              value: "off"
+            - name: DNS_ADDRESS
+              value: 192.168.3.61
             - name: TZ
               value: America/Los_Angeles
             - name: UPDATER_PERIOD
