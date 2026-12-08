@@ -17,30 +17,31 @@ helmCharts:
 configMapGenerator:
   - name: kubernetes-mixin-dashboards
     files:
-      - dashboards/kubernetes-mixin/apiserver.json
-      - dashboards/kubernetes-mixin/cluster-total.json
-      - dashboards/kubernetes-mixin/controller-manager.json
-      - dashboards/kubernetes-mixin/k8s-resources-cluster.json
-      - dashboards/kubernetes-mixin/k8s-resources-namespace.json
-      - dashboards/kubernetes-mixin/k8s-resources-node.json
-      - dashboards/kubernetes-mixin/k8s-resources-nodes-overview.json
-      - dashboards/kubernetes-mixin/k8s-resources-pod.json
-      - dashboards/kubernetes-mixin/k8s-resources-windows-cluster.json
-      - dashboards/kubernetes-mixin/k8s-resources-windows-namespace.json
-      - dashboards/kubernetes-mixin/k8s-resources-windows-pod.json
-      - dashboards/kubernetes-mixin/k8s-resources-workload.json
-      - dashboards/kubernetes-mixin/k8s-resources-workloads-namespace.json
-      - dashboards/kubernetes-mixin/k8s-windows-cluster-rsrc-use.json
-      - dashboards/kubernetes-mixin/k8s-windows-node-rsrc-use.json
-      - dashboards/kubernetes-mixin/kubelet.json
-      - dashboards/kubernetes-mixin/namespace-by-pod.json
-      - dashboards/kubernetes-mixin/namespace-by-workload.json
-      - dashboards/kubernetes-mixin/persistentvolumesusage.json
-      - dashboards/kubernetes-mixin/pod-total.json
-      - dashboards/kubernetes-mixin/proxy.json
-      - dashboards/kubernetes-mixin/scheduler.json
-      - dashboards/kubernetes-mixin/workload-total.json
+      - mixin-apiserver.json=dashboards/kubernetes-mixin/apiserver.json
+      - mixin-cluster-total.json=dashboards/kubernetes-mixin/cluster-total.json
+      - mixin-controller-manager.json=dashboards/kubernetes-mixin/controller-manager.json
+      - mixin-k8s-resources-cluster.json=dashboards/kubernetes-mixin/k8s-resources-cluster.json
+      - mixin-k8s-resources-namespace.json=dashboards/kubernetes-mixin/k8s-resources-namespace.json
+      - mixin-k8s-resources-node.json=dashboards/kubernetes-mixin/k8s-resources-node.json
+      - mixin-k8s-resources-nodes-overview.json=dashboards/kubernetes-mixin/k8s-resources-nodes-overview.json
+      - mixin-k8s-resources-pod.json=dashboards/kubernetes-mixin/k8s-resources-pod.json
+      - mixin-k8s-resources-windows-cluster.json=dashboards/kubernetes-mixin/k8s-resources-windows-cluster.json
+      - mixin-k8s-resources-windows-namespace.json=dashboards/kubernetes-mixin/k8s-resources-windows-namespace.json
+      - mixin-k8s-resources-windows-pod.json=dashboards/kubernetes-mixin/k8s-resources-windows-pod.json
+      - mixin-k8s-resources-workload.json=dashboards/kubernetes-mixin/k8s-resources-workload.json
+      - mixin-k8s-resources-workloads-namespace.json=dashboards/kubernetes-mixin/k8s-resources-workloads-namespace.json
+      - mixin-k8s-windows-cluster-rsrc-use.json=dashboards/kubernetes-mixin/k8s-windows-cluster-rsrc-use.json
+      - mixin-k8s-windows-node-rsrc-use.json=dashboards/kubernetes-mixin/k8s-windows-node-rsrc-use.json
+      - mixin-kubelet.json=dashboards/kubernetes-mixin/kubelet.json
+      - mixin-namespace-by-pod.json=dashboards/kubernetes-mixin/namespace-by-pod.json
+      - mixin-namespace-by-workload.json=dashboards/kubernetes-mixin/namespace-by-workload.json
+      - mixin-persistentvolumesusage.json=dashboards/kubernetes-mixin/persistentvolumesusage.json
+      - mixin-pod-total.json=dashboards/kubernetes-mixin/pod-total.json
+      - mixin-proxy.json=dashboards/kubernetes-mixin/proxy.json
+      - mixin-scheduler.json=dashboards/kubernetes-mixin/scheduler.json
+      - mixin-workload-total.json=dashboards/kubernetes-mixin/workload-total.json
     options:
+      disableNameSuffixHash: true
       labels:
         grafana_dashboard: "1"
       annotations:

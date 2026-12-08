@@ -48,13 +48,25 @@ data:
       udev_data_path           = "/host/udev"
     }
 
+    discovery.relabel "node_exporter" {
+      targets = prometheus.exporter.unix.default.targets
+
+      rule {
+        source_labels = ["instance"]
+        target_label  = "node"
+      }
+
+      rule {
+        target_label = "job"
+        replacement  = "node-exporter"
+      }
+    }
+
+    // The embedded exporter runs locally on each Alloy DaemonSet pod.
     prometheus.scrape "node" {
-      targets         = prometheus.exporter.unix.default.targets
+      targets         = discovery.relabel.node_exporter.output
       forward_to      = [prometheus.remote_write.default.receiver]
       scrape_interval = "15s"
-      clustering {
-        enabled = true
-      }
     }
 
     // ========================================================================
@@ -149,18 +161,27 @@ data:
       }
     }
 
-    // cAdvisor emits root/aggregate cgroup metrics (empty "container"
-    // label) alongside real per-container metrics. The aggregates are
-    // ~3x the cardinality of the per-container data and aren't used by
-    // any dashboard here, so drop them before remote_write.
+    // Keep pod network counters (which have an empty container label)
+    // while dropping the other empty-container aggregates.
     prometheus.relabel "cadvisor" {
       forward_to = [prometheus.remote_write.default.receiver]
 
       rule {
-        source_labels = ["__name__", "container"]
-        separator     = "@"
-        regex         = "container_.+@"
+        source_labels = ["__name__", "pod", "interface"]
+        regex         = "container_network_.+;[^;]+;[^;]+"
+        target_label  = "__tmp_keep_pod_network"
+        replacement   = "true"
+      }
+
+      rule {
+        source_labels = ["__name__", "container", "__tmp_keep_pod_network"]
+        regex         = "container_.+;;"
         action        = "drop"
+      }
+
+      rule {
+        regex  = "__tmp_keep_pod_network"
+        action = "labeldrop"
       }
     }
 
@@ -172,13 +193,16 @@ data:
       targets = discovery.kubernetes.nodes.targets
 
       rule {
-        target_label = "__address__"
-        replacement  = "kubernetes.default.svc:443"
+        source_labels = ["__meta_kubernetes_node_labelpresent_node_role_kubernetes_io_control_plane"]
+        regex         = "true"
+        action        = "keep"
       }
 
       rule {
-        target_label = "__metrics_path__"
-        replacement  = "/metrics"
+        source_labels = ["__address__"]
+        regex         = "(.+):[0-9]+"
+        target_label  = "__address__"
+        replacement   = "$1:6443"
       }
     }
 
@@ -189,24 +213,35 @@ data:
       scrape_interval = "30s"
       bearer_token_file = "/var/run/secrets/kubernetes.io/serviceaccount/token"
       tls_config {
-        insecure_skip_verify = true
+        ca_file     = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+        server_name = "kubernetes.default.svc"
       }
       clustering {
         enabled = true
       }
     }
 
-    // apiserver/etcd histogram buckets (per verb/resource/group/version/
-    // client/code) are the dominant source of cardinality here (~86000 of
-    // ~111000 series for this job). _sum/_count remain for rate/average
-    // queries; only the per-bucket quantile detail is dropped.
+    // Keep only the histogram buckets used by the mixin's API server dashboard
+    // and recording rules to limit series cardinality.
     prometheus.relabel "api_server" {
       forward_to = [prometheus.remote_write.default.receiver]
 
       rule {
         source_labels = ["__name__"]
-        regex         = ".+_bucket"
+        regex         = "apiserver_request_sli_duration_seconds_bucket|workqueue_queue_duration_seconds_bucket"
+        target_label  = "__tmp_keep_histogram"
+        replacement   = "true"
+      }
+
+      rule {
+        source_labels = ["__name__", "__tmp_keep_histogram"]
+        regex         = ".+_bucket;"
         action        = "drop"
+      }
+
+      rule {
+        regex  = "__tmp_keep_histogram"
+        action = "labeldrop"
       }
     }
 
@@ -280,7 +315,7 @@ data:
       role = "pod"
       selectors {
         role  = "pod"
-        field = "spec.nodeName=" + env("HOSTNAME")
+        field = "spec.nodeName=" + sys.env("HOSTNAME")
       }
     }
 

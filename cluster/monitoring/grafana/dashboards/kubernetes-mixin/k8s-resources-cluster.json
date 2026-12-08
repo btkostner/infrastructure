@@ -483,7 +483,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum(max by (cluster, namespace, pod, container)(container_memory_rss{job=\"cadvisor\", cluster=\"$cluster\", container!=\"\"})) by (namespace)",
+               "expr": "sum(max by (cluster, namespace, pod, container)(container_memory_rss{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", container!=\"\"})) by (namespace)",
                "legendFormat": "__auto"
             }
          ],
@@ -596,7 +596,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum(max by (cluster, namespace, pod, container)(container_memory_rss{job=\"cadvisor\", cluster=\"$cluster\", container!=\"\"})) by (namespace)",
+               "expr": "sum(max by (cluster, namespace, pod, container)(container_memory_rss{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", container!=\"\"})) by (namespace)",
                "format": "table",
                "instant": true
             },
@@ -614,7 +614,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum(max by (cluster, namespace, pod, container)(container_memory_rss{job=\"cadvisor\", cluster=\"$cluster\", container!=\"\"})) by (namespace) / sum(namespace_memory:kube_pod_container_resource_requests:sum{cluster=\"$cluster\"}) by (namespace)",
+               "expr": "sum(max by (cluster, namespace, pod, container)(container_memory_rss{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", container!=\"\"})) by (namespace) / sum(namespace_memory:kube_pod_container_resource_requests:sum{cluster=\"$cluster\"}) by (namespace)",
                "format": "table",
                "instant": true
             },
@@ -632,7 +632,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum(max by (cluster, namespace, pod, container)(container_memory_rss{job=\"cadvisor\", cluster=\"$cluster\", container!=\"\"})) by (namespace) / sum(namespace_memory:kube_pod_container_resource_limits:sum{cluster=\"$cluster\"}) by (namespace)",
+               "expr": "sum(max by (cluster, namespace, pod, container)(container_memory_rss{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", container!=\"\"})) by (namespace) / sum(namespace_memory:kube_pod_container_resource_limits:sum{cluster=\"$cluster\"}) by (namespace)",
                "format": "table",
                "instant": true
             }
@@ -755,7 +755,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum((8 * rate(container_network_receive_bytes_total{job=\"cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval]))) by (namespace)",
+               "expr": "sum((8 * rate(container_network_receive_bytes_total{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval]))) by (namespace)",
                "format": "table",
                "instant": true
             },
@@ -764,7 +764,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum((8 * rate(container_network_transmit_bytes_total{job=\"cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval]))) by (namespace)",
+               "expr": "sum((8 * rate(container_network_transmit_bytes_total{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval]))) by (namespace)",
                "format": "table",
                "instant": true
             },
@@ -773,7 +773,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum(rate(container_network_receive_packets_total{job=\"cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
+               "expr": "sum(rate(container_network_receive_packets_total{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
                "format": "table",
                "instant": true
             },
@@ -782,7 +782,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum(rate(container_network_transmit_packets_total{job=\"cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
+               "expr": "sum(rate(container_network_transmit_packets_total{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
                "format": "table",
                "instant": true
             },
@@ -791,7 +791,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum(rate(container_network_receive_packets_dropped_total{job=\"cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
+               "expr": "sum(rate(container_network_receive_packets_dropped_total{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
                "format": "table",
                "instant": true
             },
@@ -800,7 +800,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum(rate(container_network_transmit_packets_dropped_total{job=\"cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
+               "expr": "sum(rate(container_network_transmit_packets_dropped_total{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
                "format": "table",
                "instant": true
             }
@@ -899,7 +899,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum((8 * rate(container_network_receive_bytes_total{job=\"cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval]))) by (namespace)",
+               "expr": "sum((8 * rate(container_network_receive_bytes_total{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval]))) by (namespace)",
                "legendFormat": "__auto"
             }
          ],
@@ -950,7 +950,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum((8 * rate(container_network_transmit_bytes_total{job=\"cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval]))) by (namespace)",
+               "expr": "sum((8 * rate(container_network_transmit_bytes_total{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval]))) by (namespace)",
                "legendFormat": "__auto"
             }
          ],
@@ -1001,7 +1001,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "avg((8 * rate(container_network_receive_bytes_total{job=\"cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval]))) by (namespace)",
+               "expr": "avg((8 * rate(container_network_receive_bytes_total{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval]))) by (namespace)",
                "legendFormat": "__auto"
             }
          ],
@@ -1052,7 +1052,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "avg((8 * rate(container_network_transmit_bytes_total{job=\"cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval]))) by (namespace)",
+               "expr": "avg((8 * rate(container_network_transmit_bytes_total{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval]))) by (namespace)",
                "legendFormat": "__auto"
             }
          ],
@@ -1103,7 +1103,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum(rate(container_network_receive_packets_total{job=\"cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
+               "expr": "sum(rate(container_network_receive_packets_total{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
                "legendFormat": "__auto"
             }
          ],
@@ -1154,7 +1154,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum(rate(container_network_transmit_packets_total{job=\"cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
+               "expr": "sum(rate(container_network_transmit_packets_total{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
                "legendFormat": "__auto"
             }
          ],
@@ -1205,7 +1205,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum(rate(container_network_receive_packets_dropped_total{job=\"cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
+               "expr": "sum(rate(container_network_receive_packets_dropped_total{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
                "legendFormat": "__auto"
             }
          ],
@@ -1256,7 +1256,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum(rate(container_network_transmit_packets_dropped_total{job=\"cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
+               "expr": "sum(rate(container_network_transmit_packets_dropped_total{job=\"prometheus.scrape.cadvisor\", cluster=\"$cluster\", namespace=~\".+\"}[$__rate_interval])) by (namespace)",
                "legendFormat": "__auto"
             }
          ],
@@ -1307,7 +1307,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "ceil(sum by(namespace) (rate(container_fs_reads_total{job=\"cadvisor\", container!=\"\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]) + rate(container_fs_writes_total{job=\"cadvisor\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval])))",
+               "expr": "ceil(sum by(namespace) (rate(container_fs_reads_total{job=\"prometheus.scrape.cadvisor\", container!=\"\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]) + rate(container_fs_writes_total{job=\"prometheus.scrape.cadvisor\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval])))",
                "legendFormat": "__auto"
             }
          ],
@@ -1358,7 +1358,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum by(namespace) (rate(container_fs_reads_bytes_total{job=\"cadvisor\", container!=\"\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]) + rate(container_fs_writes_bytes_total{job=\"cadvisor\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]))",
+               "expr": "sum by(namespace) (rate(container_fs_reads_bytes_total{job=\"prometheus.scrape.cadvisor\", container!=\"\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]) + rate(container_fs_writes_bytes_total{job=\"prometheus.scrape.cadvisor\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]))",
                "legendFormat": "__auto"
             }
          ],
@@ -1429,7 +1429,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum by(namespace) (rate(container_fs_reads_total{job=\"cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]))",
+               "expr": "sum by(namespace) (rate(container_fs_reads_total{job=\"prometheus.scrape.cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]))",
                "format": "table",
                "instant": true
             },
@@ -1438,7 +1438,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum by(namespace) (rate(container_fs_writes_total{job=\"cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]))",
+               "expr": "sum by(namespace) (rate(container_fs_writes_total{job=\"prometheus.scrape.cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]))",
                "format": "table",
                "instant": true
             },
@@ -1447,7 +1447,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum by(namespace) (rate(container_fs_reads_total{job=\"cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]) + rate(container_fs_writes_total{job=\"cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]))",
+               "expr": "sum by(namespace) (rate(container_fs_reads_total{job=\"prometheus.scrape.cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]) + rate(container_fs_writes_total{job=\"prometheus.scrape.cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]))",
                "format": "table",
                "instant": true
             },
@@ -1456,7 +1456,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum by(namespace) (rate(container_fs_reads_bytes_total{job=\"cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]))",
+               "expr": "sum by(namespace) (rate(container_fs_reads_bytes_total{job=\"prometheus.scrape.cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]))",
                "format": "table",
                "instant": true
             },
@@ -1465,7 +1465,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum by(namespace) (rate(container_fs_writes_bytes_total{job=\"cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]))",
+               "expr": "sum by(namespace) (rate(container_fs_writes_bytes_total{job=\"prometheus.scrape.cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]))",
                "format": "table",
                "instant": true
             },
@@ -1474,7 +1474,7 @@
                   "type": "prometheus",
                   "uid": "PAE45454D0EDB9216"
                },
-               "expr": "sum by(namespace) (rate(container_fs_reads_bytes_total{job=\"cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]) + rate(container_fs_writes_bytes_total{job=\"cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]))",
+               "expr": "sum by(namespace) (rate(container_fs_reads_bytes_total{job=\"prometheus.scrape.cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]) + rate(container_fs_writes_bytes_total{job=\"prometheus.scrape.cadvisor\", device=~\"(/dev.+)|mmcblk.p.+|nvme.+|rbd.+|sd.+|vd.+|xvd.+|dm-.+|dasd.+\", container!=\"\", cluster=\"$cluster\", namespace!=\"\"}[$__rate_interval]))",
                "format": "table",
                "instant": true
             }
@@ -1539,29 +1539,13 @@
       "list": [
          {
             "current": {
-               "selected": true,
-               "text": "default",
-               "value": "default"
+               "text": "",
+               "value": ""
             },
-            "hide": 0,
-            "label": "Data source",
-            "name": "datasource",
-            "query": "prometheus",
-            "regex": "",
-            "type": "datasource"
-         },
-         {
-            "datasource": {
-               "type": "prometheus",
-               "uid": "PAE45454D0EDB9216"
-            },
-            "hide": 0,
-            "label": "cluster",
+            "hide": 2,
             "name": "cluster",
-            "query": "label_values(up{job=\"kube-state-metrics\"}, cluster)",
-            "refresh": 2,
-            "sort": 1,
-            "type": "query"
+            "query": "",
+            "type": "constant"
          }
       ]
    },

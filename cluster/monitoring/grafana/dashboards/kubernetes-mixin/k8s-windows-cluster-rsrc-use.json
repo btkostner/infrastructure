@@ -381,29 +381,13 @@
       "list": [
          {
             "current": {
-               "selected": true,
-               "text": "default",
-               "value": "default"
-            },
-            "hide": 0,
-            "label": "Data source",
-            "name": "datasource",
-            "query": "prometheus",
-            "regex": "",
-            "type": "datasource"
-         },
-         {
-            "datasource": {
-               "type": "prometheus",
-               "uid": "PAE45454D0EDB9216"
+               "text": "",
+               "value": ""
             },
             "hide": 2,
-            "label": "cluster",
             "name": "cluster",
-            "query": "label_values(up{job=\"kubernetes-windows-exporter\"}, cluster)",
-            "refresh": 2,
-            "sort": 1,
-            "type": "query"
+            "query": "",
+            "type": "constant"
          }
       ]
    },
