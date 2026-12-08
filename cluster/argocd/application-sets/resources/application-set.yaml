@@ -15,9 +15,22 @@ spec:
           - path: cluster/*/*/kustomization.yaml
           - path: cluster/argocd/application-sets/kustomization.yaml
             exclude: true
+          - path: cluster/monitoring/grafana/kustomization.yaml
+            exclude: true
         repoURL: https://github.com/btkostner/infrastructure.git
         requeueAfterSeconds: 20
         revision: HEAD
+    - git:
+        files:
+          - path: cluster/monitoring/grafana/kustomization.yaml
+        repoURL: https://github.com/btkostner/infrastructure.git
+        requeueAfterSeconds: 20
+        revision: HEAD
+        template:
+          spec:
+            syncPolicy:
+              automated:
+                prune: true
   syncPolicy:
     preserveResourcesOnDeletion: true
   template:
@@ -60,8 +73,6 @@ spec:
             - /spec/volumeName
         - group: ""
           kind: ConfigMap
-          managedFieldsManagers:
-            - argocd-controller
           jsonPointers:
             - /data/ca.crt
             - /data/tls.crt

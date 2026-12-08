@@ -1,6 +1,8 @@
 prometheus:
   monitor:
     enabled: true
+    # Preserve the object labels when Alloy adds scrape target labels.
+    honorLabels: true
 
 prometheusScrape: true
 
