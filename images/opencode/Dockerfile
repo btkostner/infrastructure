@@ -1,7 +1,7 @@
 FROM ubuntu:26.04
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG OPENCODE_VERSION=latest
+ARG OPENCODE_VERSION=2.4.5
 # renovate: datasource=github-tags depName=kubernetes/kubernetes
 ARG KUBECTL_VERSION=v1.34.2
 
@@ -95,11 +95,11 @@ RUN useradd --create-home --home-dir /home/opencode --shell /usr/bin/zsh --uid 1
 RUN if [ "$OPENCODE_VERSION" = "latest" ]; then \
         export HOME=/tmp/opencode-install; \
         mkdir -p "$HOME"; \
-        curl -fsSL https://opencode.ai/install | bash -s -- --no-modify-path; \
+        curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path; \
     else \
         export HOME=/tmp/opencode-install; \
         mkdir -p "$HOME"; \
-        curl -fsSL https://opencode.ai/install | bash -s -- --version "$OPENCODE_VERSION" --no-modify-path; \
+        curl -fsSL https://opencode.ai/v2/install | bash -s -- --version "$OPENCODE_VERSION" --no-modify-path; \
     fi \
     && install -m 0755 /tmp/opencode-install/.opencode/bin/opencode /usr/local/bin/opencode \
     && rm -rf /tmp/opencode-install
