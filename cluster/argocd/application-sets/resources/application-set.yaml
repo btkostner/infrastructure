@@ -27,7 +27,12 @@ spec:
         requeueAfterSeconds: 20
         revision: HEAD
         template:
+          metadata:
+            name: grafana
           spec:
+            destination:
+              server: https://kubernetes.default.svc
+            project: default
             syncPolicy:
               automated:
                 prune: true
