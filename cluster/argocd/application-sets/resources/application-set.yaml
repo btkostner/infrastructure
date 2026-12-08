@@ -15,27 +15,9 @@ spec:
           - path: cluster/*/*/kustomization.yaml
           - path: cluster/argocd/application-sets/kustomization.yaml
             exclude: true
-          - path: cluster/monitoring/grafana/kustomization.yaml
-            exclude: true
         repoURL: https://github.com/btkostner/infrastructure.git
         requeueAfterSeconds: 20
         revision: HEAD
-    - git:
-        files:
-          - path: cluster/monitoring/grafana/kustomization.yaml
-        repoURL: https://github.com/btkostner/infrastructure.git
-        requeueAfterSeconds: 20
-        revision: HEAD
-        template:
-          metadata:
-            name: grafana
-          spec:
-            destination:
-              server: https://kubernetes.default.svc
-            project: default
-            syncPolicy:
-              automated:
-                prune: true
   syncPolicy:
     preserveResourcesOnDeletion: true
   template:
