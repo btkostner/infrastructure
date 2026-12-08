@@ -43,5 +43,6 @@ resources:
   - ./resources/ceph-object-store.yaml
   - ./resources/http-route.yaml
   - ./resources/storage-class-block-danger.yaml
+  - ./resources/storage-class-block-opencode-session.yaml
   - ./resources/storage-class-block-safe.yaml
   - ./resources/storage-class-object.yaml
