@@ -82,6 +82,8 @@ schedules:
     useOwnerReferencesInBackup: false
     template:
       datamover: velero
+      excludedNamespaces:
+        - opencode-workers
       resourcePolicy:
         kind: configmap
         name: resource-policy
