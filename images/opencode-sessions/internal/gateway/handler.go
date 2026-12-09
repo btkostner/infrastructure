@@ -1250,21 +1250,10 @@ func (h *Handler) listActive(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": active})
 }
 func (h *Handler) worktrees(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "worktree mutation requires a supported durable operation", http.StatusNotImplemented)
-		return
-	}
-	project := r.URL.Query().Get("projectID")
-	roots, err := h.store.Roots(r.Context())
+	list, err := h.store.ListWorktreeDirectories(r.Context(), r.URL.Query().Get("projectID"))
 	if err != nil {
-		http.Error(w, err.Error(), 503)
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
-	}
-	list := make([]map[string]string, 0)
-	for _, root := range roots {
-		if root.Project == project && root.State != "expiring" && root.Phase == "prepared" && root.Directory != "" {
-			list = append(list, map[string]string{"directory": root.Directory})
-		}
 	}
 	writeJSON(w, http.StatusOK, list)
 }

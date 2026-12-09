@@ -82,6 +82,32 @@ func (s *Store) AdmitWorktree(ctx context.Context, in WorktreeAdmission) (Root, 
 	return root, nil
 }
 
+type WorktreeDirectory struct {
+	Directory string `json:"directory"`
+}
+
+func (s *Store) ListWorktreeDirectories(ctx context.Context, projectID string) ([]WorktreeDirectory, error) {
+	// roots.project is reserved for admission identity. Only roots without any
+	// session can still use their explicit admission project for discovery.
+	rows, err := s.db.Query(ctx, `
+		SELECT r.directory
+		FROM roots r
+		WHERE r.phase='prepared' AND r.state NOT IN ('expiring','expired') AND r.directory<>''
+		AND (
+			EXISTS (SELECT 1 FROM sessions s WHERE s.root_id=r.id AND s.projection #>> '{data,projectID}'=$1)
+			OR (r.project=$1 AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.root_id=r.id))
+		)
+		ORDER BY r.created_at, r.id`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (WorktreeDirectory, error) {
+		var worktree WorktreeDirectory
+		err := row.Scan(&worktree.Directory)
+		return worktree, err
+	})
+}
+
 func (s *Store) WorktreeBranch(ctx context.Context, rootID string) (string, error) {
 	var branch string
 	err := s.db.QueryRow(ctx, `SELECT COALESCE(payload->>'branch','') FROM operations WHERE id='prepare-'||$1`, rootID).Scan(&branch)
