@@ -62,7 +62,7 @@ func (s *Store) ReserveSessionCreate(ctx context.Context, rootID, sessionID, par
 		}
 	}
 	operationID := "create-" + sessionID
-	_, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,payload) VALUES($1,$2,'create',$3,$4::jsonb) ON CONFLICT(id) DO NOTHING`, operationID, rootID, sessionID, string(payload))
+	_, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,request_key,native_id,method,path,content_type,body,payload) VALUES($1,$2,'create',$3,$4,$3,'POST','/api/session','application/json',$5::bytea,$6::jsonb) ON CONFLICT(id) DO NOTHING`, operationID, rootID, sessionID, operationID, payload, string(payload))
 	if err != nil {
 		return "", "", err
 	}
@@ -77,7 +77,7 @@ func (s *Store) ReserveSessionCreate(ctx context.Context, rootID, sessionID, par
 	if err = tx.QueryRow(ctx, `SELECT state FROM sessions WHERE id=$1`, sessionID).Scan(&phase); err != nil {
 		return "", "", err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE roots SET idle_since=NULL,updated_at=clock_timestamp() WHERE id=$1`, rootID); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE roots SET idle_since=NULL,activity_version=activity_version+1,updated_at=clock_timestamp() WHERE id=$1`, rootID); err != nil {
 		return "", "", err
 	}
 	if err = tx.Commit(ctx); err != nil {
@@ -88,6 +88,14 @@ func (s *Store) ReserveSessionCreate(ctx context.Context, rootID, sessionID, par
 
 // RetireSession fences a pending create before forwarding a DELETE to the worker.
 func (s *Store) RetireSession(ctx context.Context, rootID, sessionID string) error {
+	_, err := s.RequestSessionDelete(ctx, rootID, sessionID, "/api/session/"+sessionID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	return err
+}
+
+func (s *Store) CompleteCreate(ctx context.Context, rootID, sessionID string, status int) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -97,37 +105,9 @@ func (s *Store) RetireSession(ctx context.Context, rootID, sessionID string) err
 	if err = tx.QueryRow(ctx, `SELECT state FROM roots WHERE id=$1 FOR UPDATE`, rootID).Scan(&rootState); err != nil {
 		return err
 	}
-	if rootState != "active" && rootState != "suspending" && rootState != "parked" {
-		return errors.New("session root is expiring")
+	if rootState != "active" {
+		return errors.New("session root is not active")
 	}
-	var state string
-	if err = tx.QueryRow(ctx, `SELECT state FROM sessions WHERE id=$1 AND root_id=$2 FOR UPDATE`, sessionID, rootID).Scan(&state); err != nil {
-		return err
-	}
-	if state == "deleted" || state == "retired" {
-		return nil
-	}
-	if _, err = tx.Exec(ctx, `UPDATE sessions SET state='deleted' WHERE id=$1 AND root_id=$2`, sessionID, rootID); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `UPDATE root_heads SET state='retired' WHERE root_id=$1 AND session_id=$2`, rootID, sessionID); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `UPDATE operations SET state='uncertain',lease_until=NULL WHERE id=$1 AND kind='create' AND state IN ('queued','running')`, "create-"+sessionID); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `UPDATE roots SET idle_since=NULL,updated_at=clock_timestamp() WHERE id=$1`, rootID); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
-}
-
-func (s *Store) CompleteCreate(ctx context.Context, rootID, sessionID string, status int) error {
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
 	var state string
 	if err = tx.QueryRow(ctx, `SELECT state FROM sessions WHERE id=$1 AND root_id=$2 FOR UPDATE`, sessionID, rootID).Scan(&state); err != nil {
 		return err
@@ -141,7 +121,7 @@ func (s *Store) CompleteCreate(ctx context.Context, rootID, sessionID string, st
 	if _, err = tx.Exec(ctx, `UPDATE root_heads SET state='ready' WHERE root_id=$1 AND session_id=$2 AND state='creating'`, rootID, sessionID); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE roots SET idle_since=clock_timestamp(),observed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1 AND state='active' AND NOT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','uncertain'))`, rootID); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE roots SET idle_since=NULL,observed_at=NULL,activity_version=activity_version+1,updated_at=clock_timestamp() WHERE id=$1 AND state='active'`, rootID); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

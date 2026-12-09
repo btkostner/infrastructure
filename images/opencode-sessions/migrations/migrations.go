@@ -2,7 +2,11 @@ package migrations
 
 import _ "embed"
 
-// Initial creates the coordinator's projection and lifecycle schema.
-//
 //go:embed 001_initial.sql
-var Initial string
+var initial string
+
+//go:embed 002_durable_operations.sql
+var durableOperations string
+
+// Initial creates the coordinator's projection and lifecycle schema, then upgrades it.
+var Initial = initial + "\n" + durableOperations

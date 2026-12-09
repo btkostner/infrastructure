@@ -89,6 +89,8 @@ func run(ctx context.Context) error {
 	httpServer := &http.Server{Addr: ":8080", Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	scaler := platform.NewScaler(store, c.namespace)
 	reconciler := platform.NewReconciler(store, bridge)
+	reconciler.PrepareWorktree = handler.PrepareWorktree
+	reconciler.ReconcileWork = handler.ReconcileWork
 	errCh := make(chan error, 3)
 	go func() { errCh <- httpServer.ListenAndServe() }()
 	go func() { errCh <- scaler.Run(ctx) }()

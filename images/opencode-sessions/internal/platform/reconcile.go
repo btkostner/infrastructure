@@ -10,14 +10,17 @@ import (
 )
 
 type Reconciler struct {
-	sessions *session.Store
-	bridge   *Bridge
-	interval time.Duration
+	sessions        *session.Store
+	bridge          *Bridge
+	interval        time.Duration
+	PrepareWorktree func(context.Context, session.Root) error
+	ReconcileWork   func(context.Context, session.Root) error
 }
 
 func NewReconciler(store *session.Store, bridge *Bridge) *Reconciler {
 	return &Reconciler{sessions: store, bridge: bridge, interval: 5 * time.Second}
 }
+
 func (r *Reconciler) Run(ctx context.Context) error {
 	ticker := time.NewTicker(r.interval)
 	defer ticker.Stop()
@@ -32,6 +35,7 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		}
 	}
 }
+
 func (r *Reconciler) Step(ctx context.Context) error {
 	roots, err := r.sessions.Roots(ctx)
 	if err != nil {
@@ -69,34 +73,88 @@ func (r *Reconciler) Step(ctx context.Context) error {
 			_ = r.sessions.FinishExpiry(ctx, root.ID)
 			continue
 		}
-		active, err := r.sessions.Demand(ctx, root.ID)
+		if err := r.bridge.EnsureScaleTarget(ctx, root); err != nil {
+			continue
+		}
+		claimUID, _, err := r.bridge.EnsureClaim(ctx, root)
 		if err != nil {
 			continue
 		}
-		if active && root.State == "active" && root.SandboxUID != "" {
-			if err = r.bridge.SetOperatingMode(ctx, root, "Running"); err != nil {
+		if root.ClaimUID != "" && root.ClaimUID != claimUID {
+			continue
+		}
+		if root.ClaimUID == "" {
+			if err = r.sessions.RecordClaim(ctx, root.ID, claimUID); err != nil {
 				continue
 			}
+			root.ClaimUID = claimUID
 		}
-		_, _, _, podUID, err := r.bridge.ResolveReadyWorker(ctx, root)
+		if err = r.bridge.ObserveReplicas(ctx, root); err != nil {
+			continue
+		}
+		desired, err := r.bridge.DesiredReplicas(ctx, root)
 		if err != nil {
 			continue
 		}
-		if root.Generation != "" && root.Generation != podUID {
-			continue
-		}
-		if active {
-			if err = r.sessions.CompleteWake(ctx, root.ID); err != nil {
+		if desired > 0 || root.State == "active" {
+			if err = r.bridge.SetClaimMode(ctx, root, "Running"); err != nil {
 				continue
 			}
 		}
-		if root.State != "active" {
+
+		if root.State == "parked" && desired == 0 {
+			continue
+		}
+		ip, sandbox, claim, err := r.bridge.ResolveWorkerPod(ctx, root)
+		if err != nil {
+			continue
+		}
+		if claim != root.ClaimUID {
+			continue
+		}
+		generation, err := r.bridge.BootstrapWorker(ctx, root, ip)
+		if err != nil {
+			continue
+		}
+		// Bootstrap acknowledges native startup; read it again through the
+		// authenticated readiness path before committing generation adoption.
+		generation, err = r.bridge.nativeReady(ctx, ip, root.ID, generation)
+		if err != nil {
+			continue
+		}
+		if root.Generation != generation || root.SandboxUID != sandbox {
+			if err = r.sessions.AdoptWorker(ctx, root, sandbox, generation); err != nil {
+				continue
+			}
+			root.Generation, root.SandboxUID = generation, sandbox
+			root.State = "active"
+		}
+		if root.Phase == "preparing" && r.PrepareWorktree != nil {
+			if err = r.PrepareWorktree(ctx, root); err != nil {
+				continue
+			}
+			root, err = r.sessions.Root(ctx, root.ID)
+			if err != nil {
+				continue
+			}
+		}
+		if root.Phase == "prepared" && r.ReconcileWork != nil {
+			if err = r.ReconcileWork(ctx, root); err != nil {
+				continue
+			}
+		}
+		if root.State != "active" || desired > 0 {
 			continue
 		}
 		if ok, err := r.sessions.BeginSuspend(ctx, root.ID); err != nil {
 			continue
 		} else if ok {
-			if err = r.bridge.SetOperatingMode(ctx, root, "Suspended"); err != nil {
+			current, getErr := r.sessions.Root(ctx, root.ID)
+			if getErr != nil {
+				continue
+			}
+			current.State = "suspending"
+			if err = r.bridge.SetClaimMode(ctx, current, "Suspended"); err != nil {
 				_ = r.sessions.EndSuspend(ctx, root.ID, false)
 				continue
 			}
@@ -107,3 +165,4 @@ func (r *Reconciler) Step(ctx context.Context) error {
 	}
 	return nil
 }
+

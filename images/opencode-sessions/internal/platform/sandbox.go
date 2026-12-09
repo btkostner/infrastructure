@@ -5,14 +5,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"time"
 
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/session"
+	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/worker"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
+)
+
+const (
+	replicaPath = "spec.replicas"
 )
 
 var (
@@ -28,45 +37,139 @@ type Bridge struct {
 	namespace, pool string
 	sessions        *session.Store
 	workerPassword  string
+	httpClient      *http.Client
 }
 
 func NewBridge(c dynamic.Interface, store *session.Store, namespace, pool, password string) *Bridge {
-	return &Bridge{client: c, namespace: namespace, pool: pool, sessions: store, workerPassword: password}
+	return &Bridge{client: c, namespace: namespace, pool: pool, sessions: store, workerPassword: password, httpClient: &http.Client{}}
 }
 
 func objectName(root string) string { return "oc-" + root[:24] }
+func scaleTargetObject(name, namespace, selector string) map[string]any {
+	return map[string]any{
+		"apiVersion": "sessions.btkostner.network/v1alpha1",
+		"kind":       "SessionScale",
+		"metadata":   map[string]any{"name": name, "namespace": namespace},
+		"spec":       map[string]any{"selector": selector},
+	}
+}
+
+func scaledObjectObject(name, namespace string) map[string]any {
+	return map[string]any{
+		"apiVersion": "keda.sh/v1alpha1",
+		"kind":       "ScaledObject",
+		"metadata":   map[string]any{"name": name, "namespace": namespace},
+		"spec": map[string]any{
+			"pollingInterval": 5,
+			"cooldownPeriod":  120,
+			"maxReplicaCount": 1,
+			"scaleTargetRef":  map[string]any{"apiVersion": "sessions.btkostner.network/v1alpha1", "kind": "SessionScale", "name": name},
+			"triggers":        []any{map[string]any{"type": "external", "metadata": map[string]string{"scalerAddress": "opencode-coordinator.developer:9090", "scalerIndex": "0", "metricName": "opencode_durable_demand"}}},
+		},
+	}
+}
 
 func (b *Bridge) EnsureScaleTarget(ctx context.Context, r session.Root) error {
 	name := objectName(r.ID)
 	selector := Selector(name)
-	obj := map[string]any{
-		"apiVersion": "sessions.btkostner.network/v1alpha1",
-		"kind":       "SessionScale",
-		"metadata":   map[string]any{"name": name, "namespace": b.namespace},
-		"spec":       map[string]any{"replicas": int64(0), "selector": selector},
+	scaleTarget, err := b.client.Resource(sessionScaleGVR).Namespace(b.namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		created := &unstructured.Unstructured{Object: scaleTargetObject(name, b.namespace, selector)}
+		scaleTarget, err = b.client.Resource(sessionScaleGVR).Namespace(b.namespace).Create(ctx, created, metav1.CreateOptions{})
 	}
-	raw, _ := json.Marshal(obj)
+	if err != nil {
+		return err
+	}
+	currentSelector, found, err := unstructured.NestedString(scaleTarget.Object, "spec", "selector")
+	if err != nil || !found || currentSelector != selector {
+		return errors.New("scale target selector does not match its root")
+	}
+	selectorStatus, _, err := unstructured.NestedString(scaleTarget.Object, "status", "selector")
+	if err != nil {
+		return err
+	}
+	if selectorStatus != "" && selectorStatus != selector {
+		return errors.New("scale target status selector does not match its root")
+	}
+	if selectorStatus == "" {
+		replicas, found, err := unstructured.NestedInt64(scaleTarget.Object, "status", "replicas")
+		if err != nil {
+			return err
+		}
+		if !found {
+			replicas = 0
+		}
+		status, _ := json.Marshal(map[string]any{"apiVersion": "sessions.btkostner.network/v1alpha1", "kind": "SessionScale", "metadata": map[string]any{"name": name, "namespace": b.namespace}, "status": map[string]any{"replicas": replicas, "selector": selector}})
+		_, err = b.client.Resource(sessionScaleGVR).Namespace(b.namespace).Patch(ctx, name, types.ApplyPatchType, status, metav1.PatchOptions{FieldManager: "opencode-coordinator"}, "status")
+		if err != nil {
+			return err
+		}
+	}
+	scaledObject := scaledObjectObject(name, b.namespace)
+	raw, _ := json.Marshal(scaledObject)
 	force := true
-	_, err := b.client.Resource(sessionScaleGVR).Namespace(b.namespace).Patch(ctx, name, types.ApplyPatchType, raw, metav1.PatchOptions{FieldManager: "opencode-coordinator", Force: &force})
-	if err != nil {
-		return err
-	}
-	statusBody, _ := json.Marshal(map[string]any{"apiVersion": "sessions.btkostner.network/v1alpha1", "kind": "SessionScale", "metadata": map[string]any{"name": name, "namespace": b.namespace}, "status": map[string]any{"replicas": int64(0), "selector": selector}})
-	_, err = b.client.Resource(sessionScaleGVR).Namespace(b.namespace).Patch(ctx, name, types.ApplyPatchType, statusBody, metav1.PatchOptions{FieldManager: "opencode-coordinator", Force: &force}, "status")
-	if err != nil {
-		return err
-	}
-	scaledObject := map[string]any{
-		"apiVersion": "keda.sh/v1alpha1",
-		"kind":       "ScaledObject",
-		"metadata":   map[string]any{"name": name, "namespace": b.namespace},
-		"spec": map[string]any{
-			"scaleTargetRef": map[string]any{"apiVersion": "sessions.btkostner.network/v1alpha1", "kind": "SessionScale", "name": name},
-			"triggers":       []any{map[string]any{"type": "external", "metadata": map[string]string{"scalerAddress": "opencode-coordinator.developer:9090", "scalerIndex": "0", "metricName": "opencode_durable_demand"}}},
-		},
-	}
-	raw, _ = json.Marshal(scaledObject)
 	_, err = b.client.Resource(scaledObjectGVR).Namespace(b.namespace).Patch(ctx, name, types.ApplyPatchType, raw, metav1.PatchOptions{FieldManager: "opencode-coordinator", Force: &force})
+	return err
+}
+
+func (b *Bridge) DesiredReplicas(ctx context.Context, r session.Root) (int64, error) {
+	obj, err := b.client.Resource(sessionScaleGVR).Namespace(b.namespace).Get(ctx, objectName(r.ID), metav1.GetOptions{})
+	if err != nil {
+		return 0, err
+	}
+	n, found, err := unstructured.NestedInt64(obj.Object, replicaPath)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		return 0, errors.New("scale target has no desired replicas")
+	}
+	if n < 0 || n > 1 {
+		return 0, fmt.Errorf("scale target has invalid desired replicas %d", n)
+	}
+	return n, nil
+}
+
+func (b *Bridge) ObserveReplicas(ctx context.Context, r session.Root) error {
+	name := objectName(r.ID)
+	claim, err := b.client.Resource(claimGVR).Namespace(b.namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	sandboxName, _, _ := unstructured.NestedString(claim.Object, "status", "sandbox", "name")
+	var sandboxUID types.UID
+	if sandboxName != "" {
+		sandbox, err := b.client.Resource(sandboxGVR).Namespace(b.namespace).Get(ctx, sandboxName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		sandboxUID = sandbox.GetUID()
+	}
+	pods, err := b.client.Resource(podGVR).Namespace(b.namespace).List(ctx, metav1.ListOptions{LabelSelector: Selector(name)})
+	if err != nil {
+		return err
+	}
+	var n int64
+	for _, pod := range pods.Items {
+		owned := false
+		for _, owner := range pod.GetOwnerReferences() {
+			if owner.Controller != nil && *owner.Controller && owner.UID == sandboxUID {
+				owned = true
+				break
+			}
+		}
+		if owned && pod.GetDeletionTimestamp() == nil && pod.GetLabels()["sandbox.users.io/opencode-session"] == name {
+			if ip, _, _ := unstructured.NestedString(pod.Object, "status", "podIP"); ip != "" {
+				n++
+			}
+		}
+	}
+	obj, err := json.Marshal(map[string]any{"apiVersion": "sessions.btkostner.network/v1alpha1", "kind": "SessionScale", "metadata": map[string]any{"name": name, "namespace": b.namespace}, "status": map[string]any{"replicas": n, "selector": Selector(name)}})
+	if err != nil {
+		return err
+	}
+	force := true
+	_, err = b.client.Resource(sessionScaleGVR).Namespace(b.namespace).Patch(ctx, name, types.ApplyPatchType, obj, metav1.PatchOptions{FieldManager: "opencode-coordinator", Force: &force}, "status")
 	return err
 }
 
@@ -80,8 +183,8 @@ func (b *Bridge) EnsureClaim(ctx context.Context, r session.Root) (string, strin
 			"warmPoolRef":           map[string]string{"name": b.pool},
 			"additionalPodMetadata": map[string]any{"labels": map[string]string{"sandbox.users.io/opencode-session": name}},
 			"env": []any{
-				map[string]any{"name": "OPENCODE_PASSWORD", "value": b.workerPasswordFor(r.ID)},
-				map[string]any{"name": "OPENCODE_WORKER_ID", "value": name},
+				map[string]any{"name": "OPENCODE_PASSWORD", "value": worker.Secret(b.workerPassword, r.ID)},
+				map[string]any{"name": "OPENCODE_WORKER_ID", "value": r.ID},
 			},
 		},
 	}
@@ -96,80 +199,160 @@ func (b *Bridge) EnsureClaim(ctx context.Context, r session.Root) (string, strin
 }
 
 func (b *Bridge) ResolveReadyWorker(ctx context.Context, r session.Root) (string, string, string, string, error) {
+	if r.Generation == "" {
+		return "", "", r.ClaimUID, "", errors.New("worker generation has not been adopted")
+	}
+	ip, sandboxName, claimUID, err := b.ResolveWorkerPod(ctx, r)
+	if err != nil {
+		return "", "", claimUID, "", err
+	}
+	generation, err := b.nativeReady(ctx, ip, r.ID, r.Generation)
+	if err != nil {
+		return "", sandboxName, claimUID, "", err
+	}
+	return ip, sandboxName, claimUID, generation, nil
+}
+
+func (b *Bridge) ResolveWorkerPod(ctx context.Context, r session.Root) (string, string, string, error) {
 	name := objectName(r.ID)
 	claim, err := b.client.Resource(claimGVR).Namespace(b.namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return "", "", "", "", err
+		return "", "", "", err
 	}
 	claimUID := string(claim.GetUID())
+	if r.ClaimUID != "" && r.ClaimUID != claimUID {
+		return "", "", claimUID, errors.New("claim incarnation changed")
+	}
 	sandboxName, _, _ := unstructured.NestedString(claim.Object, "status", "sandbox", "name")
 	if sandboxName == "" {
-		return "", "", claimUID, "", errors.New("claim has no bound sandbox")
+		return "", "", claimUID, errors.New("claim has no bound sandbox")
 	}
 	sandbox, err := b.client.Resource(sandboxGVR).Namespace(b.namespace).Get(ctx, sandboxName, metav1.GetOptions{})
 	if err != nil {
-		return "", "", claimUID, "", err
+		return "", "", claimUID, err
 	}
 	mode, _, _ := unstructured.NestedString(sandbox.Object, "spec", "operatingMode")
 	if mode != "Running" {
-		return "", "", claimUID, "", errors.New("sandbox is not running")
+		return "", sandboxName, claimUID, errors.New("sandbox is not running")
 	}
 	pods, err := b.client.Resource(podGVR).Namespace(b.namespace).List(ctx, metav1.ListOptions{LabelSelector: Selector(name)})
 	if err != nil {
-		return "", "", claimUID, "", err
+		return "", "", claimUID, err
 	}
 	for _, pod := range pods.Items {
-		ready, _, _ := unstructured.NestedSlice(pod.Object, "status", "conditions")
-		podReady := false
-		for _, item := range ready {
-			condition, ok := item.(map[string]any)
-			if ok && condition["type"] == "Ready" && condition["status"] == "True" {
-				podReady = true
+		if pod.GetDeletionTimestamp() != nil || pod.GetLabels()["sandbox.users.io/opencode-session"] != name || !podReady(pod.Object) {
+			continue
+		}
+		owned := false
+		for _, owner := range pod.GetOwnerReferences() {
+			if owner.Controller != nil && *owner.Controller && owner.UID == sandbox.GetUID() {
+				owned = true
 				break
 			}
 		}
-		if pod.GetDeletionTimestamp() == nil && pod.GetLabels()["sandbox.users.io/opencode-session"] == name && podReady {
-			ip, _, _ := unstructured.NestedString(pod.Object, "status", "podIP")
-			if ip != "" {
-				return ip, sandboxName, claimUID, string(pod.GetUID()), nil
-			}
+		if !owned {
+			continue
+		}
+		ip, _, _ := unstructured.NestedString(pod.Object, "status", "podIP")
+		if ip != "" {
+			return ip, sandboxName, claimUID, nil
 		}
 	}
-	return "", "", claimUID, "", errors.New("no ready pod for current claim")
+	return "", sandboxName, claimUID, errors.New("no ready pod for current claim")
 }
 
-func (b *Bridge) SetOperatingMode(ctx context.Context, r session.Root, mode string) error {
+func (b *Bridge) BootstrapWorker(ctx context.Context, r session.Root, ip string) (string, error) {
+	secret := worker.Secret(b.workerPassword, r.ID)
+	initCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(initCtx, http.MethodPost, "http://"+net.JoinHostPort(ip, worker.Port)+"/init", strings.NewReader(fmt.Sprintf(`{"id":%q,"source":%q}`, r.ID, r.Source)))
+	if err != nil {
+		return "", err
+	}
+	req.SetBasicAuth(worker.Username, secret)
+	req.Header.Set("content-type", "application/json")
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return "", fmt.Errorf("worker initialization failed: %s", resp.Status)
+	}
+	generation := resp.Header.Get(worker.GenerationHeader)
+	if generation == "" {
+		return "", errors.New("worker initialization returned no generation")
+	}
+	return generation, nil
+}
+
+func (b *Bridge) nativeReady(ctx context.Context, ip, rootID, expected string) (string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://"+net.JoinHostPort(ip, worker.Port)+"/readyz", nil)
+	if err != nil {
+		return "", err
+	}
+	req.SetBasicAuth(worker.Username, worker.Secret(b.workerPassword, rootID))
+	if expected != "" {
+		req.Header.Set(worker.GenerationHeader, expected)
+	}
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return "", fmt.Errorf("worker native readiness failed: %s", resp.Status)
+	}
+	generation := resp.Header.Get(worker.GenerationHeader)
+	if generation == "" || expected != "" && generation != expected {
+		return "", errors.New("worker generation changed")
+	}
+	return generation, nil
+}
+func (b *Bridge) SetClaimMode(ctx context.Context, r session.Root, mode string) error {
 	if mode != "Running" && mode != "Suspended" {
 		return fmt.Errorf("invalid sandbox mode %q", mode)
-	}
-	wantState := "active"
-	if mode == "Suspended" {
-		wantState = "suspending"
 	}
 	current, err := b.sessions.Root(ctx, r.ID)
 	if err != nil {
 		return err
 	}
-	if current.State != wantState || current.ClaimUID != r.ClaimUID || current.SandboxUID != r.SandboxUID {
-		return errors.New("sandbox transition was fenced by a newer session state")
-	}
-	if r.SandboxUID == "" {
-		return errors.New("missing fenced sandbox identity")
-	}
-	sandbox, err := b.client.Resource(sandboxGVR).Namespace(b.namespace).Get(ctx, r.SandboxUID, metav1.GetOptions{})
-	if err != nil {
-		return err
+	if current.State != r.State || current.ClaimUID == "" || current.ClaimUID != r.ClaimUID {
+		return errors.New("sandbox transition was fenced by a newer claim or session state")
 	}
 	claim, err := b.client.Resource(claimGVR).Namespace(b.namespace).Get(ctx, objectName(r.ID), metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
-	if r.ClaimUID != "" && string(claim.GetUID()) != r.ClaimUID {
+	if string(claim.GetUID()) != r.ClaimUID {
 		return errors.New("claim incarnation changed")
+	}
+	sandboxName, _, _ := unstructured.NestedString(claim.Object, "status", "sandbox", "name")
+	if sandboxName == "" {
+		return errors.New("claim has no bound sandbox")
+	}
+	sandbox, err := b.client.Resource(sandboxGVR).Namespace(b.namespace).Get(ctx, sandboxName, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	owned := false
+	for _, owner := range sandbox.GetOwnerReferences() {
+		if owner.Controller != nil && *owner.Controller && owner.UID == claim.GetUID() && owner.Kind == "SandboxClaim" {
+			owned = true
+			break
+		}
+	}
+	if !owned {
+		return errors.New("sandbox is not owned by the current claim")
 	}
 	spec, _, err := unstructured.NestedMap(sandbox.Object, "spec")
 	if err != nil || spec == nil {
 		return errors.New("sandbox spec is missing")
+	}
+	if spec["operatingMode"] == mode {
+		return nil
 	}
 	spec["operatingMode"] = mode
 	if err = unstructured.SetNestedMap(sandbox.Object, spec, "spec"); err != nil {
@@ -177,6 +360,18 @@ func (b *Bridge) SetOperatingMode(ctx context.Context, r session.Root, mode stri
 	}
 	_, err = b.client.Resource(sandboxGVR).Namespace(b.namespace).Update(ctx, sandbox, metav1.UpdateOptions{})
 	return err
+}
+
+
+func podReady(pod map[string]any) bool {
+	conditions, _, _ := unstructured.NestedSlice(pod, "status", "conditions")
+	for _, item := range conditions {
+		condition, ok := item.(map[string]any)
+		if ok && condition["type"] == "Ready" && condition["status"] == "True" {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Bridge) DeleteClaim(ctx context.Context, r session.Root) error {
@@ -225,4 +420,6 @@ func (b *Bridge) DeleteScaleTarget(ctx context.Context, r session.Root) error {
 	return nil
 }
 
-func (b *Bridge) workerPasswordFor(id string) string { return b.workerPassword + "-" + id }
+
+
+

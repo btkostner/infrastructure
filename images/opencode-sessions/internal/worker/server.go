@@ -2,10 +2,17 @@ package worker
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
-	"fmt"
-	"io"
+	"errors"
+	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,151 +21,346 @@ import (
 	"time"
 )
 
-type Init struct {
-	ID        string `json:"id"`
-	Source    string `json:"source"`
-	ProjectID string `json:"projectID"`
-	Password  string `json:"password"`
+const (
+	Username         = "worker"
+	Port             = "4097"
+	GenerationHeader = "X-OpenCode-Worker-Generation"
+)
+
+func Secret(master, rootID string) string {
+	mac := hmac.New(sha256.New, []byte(master))
+	_, _ = mac.Write([]byte(rootID))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
+
+type Init struct {
+	ID         string `json:"id"`
+	Source     string `json:"source"`
+	Directory  string `json:"directory,omitempty"`
+	ResumeOnly bool   `json:"resumeOnly,omitempty"`
+}
+
+type nativeProcess struct {
+	generation string
+	source     string
+	cmd        *exec.Cmd
+	ready      bool
+}
+
 type Server struct {
-	mu      sync.Mutex
-	current Init
-	cmd     *exec.Cmd
-	port    string
+	id, password, bindIP, data string
+	target                     *url.URL
+	transport                  *http.Transport
+	initMu                     sync.Mutex
+	mu                         sync.RWMutex
+	process                    *nativeProcess
 }
 
 func New() *Server {
-	return &Server{port: "4096", current: Init{ID: os.Getenv("OPENCODE_WORKER_ID"), Password: os.Getenv("OPENCODE_PASSWORD")}}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	return &Server{
+		id:        os.Getenv("OPENCODE_WORKER_ID"),
+		password:  os.Getenv("OPENCODE_PASSWORD"),
+		bindIP:    os.Getenv("OPENCODE_WORKER_BIND_IP"),
+		data:      "/data",
+		target:    &url.URL{Scheme: "http", Host: "127.0.0.1:4096"},
+		transport: transport,
+	}
 }
+
 func (s *Server) Run(ctx context.Context) error {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	mux.Handle("POST /init", http.HandlerFunc(s.authenticate(s.initialize)))
-	mux.Handle("GET /native/{tail...}", http.HandlerFunc(s.authenticate(s.proxy)))
-	mux.Handle("POST /native/{tail...}", http.HandlerFunc(s.authenticate(s.proxy)))
-	mux.Handle("PUT /native/{tail...}", http.HandlerFunc(s.authenticate(s.proxy)))
-	mux.Handle("PATCH /native/{tail...}", http.HandlerFunc(s.authenticate(s.proxy)))
-	mux.Handle("DELETE /native/{tail...}", http.HandlerFunc(s.authenticate(s.proxy)))
-	srv := &http.Server{Addr: ":4097", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	go func() {
-		<-ctx.Done()
-		_ = srv.Shutdown(context.Background())
-		s.stop()
-	}()
-	return srv.ListenAndServe()
+	ip, err := netip.ParseAddr(s.bindIP)
+	if err != nil || ip.IsUnspecified() || ip.IsLoopback() {
+		return errors.New("OPENCODE_WORKER_BIND_IP must be a non-loopback Pod IP")
+	}
+	srv := &http.Server{
+		Addr:              net.JoinHostPort(s.bindIP, Port),
+		Handler:           s.handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	stop := context.AfterFunc(ctx, func() {
+		s.mu.RLock()
+		if s.process != nil {
+			_ = s.process.cmd.Process.Kill()
+		}
+		s.mu.RUnlock()
+		_ = srv.Close()
+	})
+	defer stop()
+	err = srv.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
 }
-func (s *Server) authenticate(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		s.mu.Lock()
-		password := s.current.Password
-		s.mu.Unlock()
+
+func (s *Server) handler() http.Handler {
+	proxy := &httputil.ReverseProxy{
+		Transport: generationTransport{s},
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(s.target)
+			r.Out.Header.Del(GenerationHeader)
+			r.Out.Header.Del("Cookie")
+			r.Out.Header.Del("X-Forwarded-Authorization")
+			r.Out.SetBasicAuth("opencode", s.password)
+			if query := r.Out.URL.Query(); query.Has("auth_token") {
+				query.Del("auth_token")
+				r.Out.URL.RawQuery = query.Encode()
+			}
+		},
+		ModifyResponse: func(r *http.Response) error {
+			r.Header.Del("Set-Cookie")
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			if errors.Is(err, errGeneration) {
+				http.Error(w, err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			http.Error(w, "native server unavailable", http.StatusBadGateway)
+		},
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.Handle("/readyz", s.authenticate(http.HandlerFunc(s.ready)))
+	mux.Handle("/init", s.authenticate(http.HandlerFunc(s.initialize)))
+	mux.Handle("/", s.authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		generation := r.Header.Get(GenerationHeader)
+		if generation == "" {
+			http.Error(w, "missing worker generation", http.StatusServiceUnavailable)
+			return
+		}
+		ctx := context.WithValue(r.Context(), generationKey{}, generation)
+		proxy.ServeHTTP(w, r.WithContext(ctx))
+	})))
+	return mux
+}
+
+func (s *Server) checkout(ctx context.Context, in Init) (string, error) {
+	root := filepath.Join(s.data, "source")
+	info, err := os.Lstat(root)
+	if err == nil {
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("existing source checkout is not a plain directory")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	} else {
+		temp := filepath.Join(s.data, ".source-"+rand.Text())
+		cmd := exec.CommandContext(ctx, "git", "clone", "--", in.Source, temp)
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			_ = os.RemoveAll(temp)
+			return "", errors.New("git clone failed: " + string(output))
+		}
+		if err := os.Rename(temp, root); err != nil {
+			_ = os.RemoveAll(temp)
+			return "", err
+		}
+	}
+	remote, err := exec.CommandContext(ctx, "git", "-C", root, "remote", "get-url", "origin").Output()
+	if err != nil || strings.TrimSpace(string(remote)) != in.Source {
+		return "", errors.New("existing checkout does not match requested source")
+	}
+	canonical, err := filepath.EvalSymlinks(root)
+	parent, parentErr := filepath.EvalSymlinks(s.data)
+	if err != nil || parentErr != nil || canonical != filepath.Join(parent, "source") {
+		return "", errors.New("source checkout resolves outside its canonical path")
+	}
+	marker := filepath.Join(s.data, ".opencode-worker.json")
+	expected, _ := json.Marshal(struct {
+		ID     string `json:"id"`
+		Source string `json:"source"`
+	}{in.ID, in.Source})
+	if raw, err := os.ReadFile(marker); err == nil {
+		if string(raw) != string(expected) {
+			return "", errors.New("persistent checkout belongs to another worker identity")
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		temp := marker + "." + rand.Text()
+		if err := os.WriteFile(temp, expected, 0600); err != nil {
+			return "", err
+		}
+		if err := os.Rename(temp, marker); err != nil {
+			_ = os.Remove(temp)
+			return "", err
+		}
+	} else {
+		return "", err
+	}
+	if err = os.MkdirAll(filepath.Join(s.data, "worktrees"), 0755); err != nil {
+		return "", err
+	}
+	return root, nil
+}
+
+func (s *Server) authenticate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, got, ok := r.BasicAuth()
-		if !ok || user != "opencode-coordinator" || password == "" || got != password {
+		if !ok || user != Username || s.id == "" || s.password == "" || !hmac.Equal([]byte(got), []byte(s.password)) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		next(w, r)
-	}
+		next.ServeHTTP(w, r)
+	})
 }
+
 func (s *Server) initialize(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	var in Init
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil || in.ID == "" || in.Source == "" || in.ProjectID == "" || in.Password == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil || in.ID == "" || in.Source == "" {
 		http.Error(w, "invalid initialization", http.StatusBadRequest)
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cmd != nil {
-		if s.current.ID == in.ID {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		http.Error(w, "worker incarnation already initialized", http.StatusConflict)
-		return
-	}
-	if s.current.ID != "" && s.current.ID != in.ID {
+	if s.id != in.ID {
 		http.Error(w, "worker incarnation mismatch", http.StatusConflict)
 		return
 	}
-	s.current = in
-	root := "/data/source"
-	if err := os.MkdirAll(root, 0755); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+
+	s.initMu.Lock()
+	defer s.initMu.Unlock()
+	root, err := s.checkout(r.Context(), in)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
-	cmd := exec.CommandContext(r.Context(), "git", "clone", "--", in.Source, root)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	if output, err := cmd.CombinedOutput(); err != nil {
-		http.Error(w, fmt.Sprintf("git clone: %v: %s", err, strings.TrimSpace(string(output))), http.StatusBadGateway)
+	process, err := s.start(r.Context(), root, in.Source)
+	if err != nil {
+		http.Error(w, "cannot start native server", http.StatusBadGateway)
 		return
 	}
-	if err := os.MkdirAll("/data/worktrees", 0755); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	s.cmd = exec.Command("/usr/local/bin/opencode", "serve", "--hostname", "127.0.0.1", "--port", s.port)
-	s.cmd.Dir = root
-	s.cmd.Env = append(os.Environ(), "OPENCODE_PASSWORD="+in.Password, "OPENCODE_DISABLE_AUTOUPDATE=1", "OPENCODE_DISABLE_MODELS_FETCH=1", "OPENCODE_CONFIG_PROJECT_DISABLE=1")
-	if err := s.cmd.Start(); err != nil {
-		s.cmd = nil
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	go func(cmd *exec.Cmd) { _ = cmd.Wait() }(s.cmd)
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://127.0.0.1:"+s.port+"/api/info", nil)
-		if err != nil {
-			break
-		}
-		req.SetBasicAuth("opencode", in.Password)
-		response, err := http.DefaultClient.Do(req)
-		if err == nil {
-			response.Body.Close()
-			if response.StatusCode == http.StatusOK {
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if s.probe(ctx) == process.generation {
+			s.mu.Lock()
+			if s.process == process {
+				process.ready = true
+				w.Header().Set(GenerationHeader, process.generation)
 				w.WriteHeader(http.StatusNoContent)
+				s.mu.Unlock()
 				return
 			}
+			s.mu.Unlock()
+			break
 		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	http.Error(w, "native server failed readiness", http.StatusGatewayTimeout)
-}
-func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	password := s.current.Password
-	s.mu.Unlock()
-	target := "http://127.0.0.1:" + s.port + strings.TrimPrefix(r.URL.Path, "/native")
-	req, e := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body)
-	if e != nil {
-		http.Error(w, e.Error(), 400)
-		return
-	}
-	req.URL.RawQuery = r.URL.RawQuery
-	req.Header = r.Header.Clone()
-	req.Header.Del("Authorization")
-	req.SetBasicAuth("opencode", password)
-	resp, e := http.DefaultClient.Do(req)
-	if e != nil {
-		http.Error(w, e.Error(), 502)
-		return
-	}
-	defer resp.Body.Close()
-	for k, values := range resp.Header {
-		for _, v := range values {
-			w.Header().Add(k, v)
+		select {
+		case <-ctx.Done():
+			http.Error(w, "native server failed readiness", http.StatusGatewayTimeout)
+			return
+		case <-ticker.C:
+		}
+		s.mu.RLock()
+		running := s.process == process
+		s.mu.RUnlock()
+		if !running {
+			break
 		}
 	}
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	http.Error(w, "native server exited during initialization", http.StatusBadGateway)
 }
-func (s *Server) stop() {
+
+func (s *Server) start(ctx context.Context, root, source string) (*nativeProcess, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
+	if s.process != nil {
+		if s.process.source != source {
+			return nil, errors.New("running native server source does not match the requested checkout")
+		}
+		return s.process, nil
 	}
-	s.cmd = nil
-	s.current = Init{}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cmd := exec.Command("/usr/local/bin/opencode", "serve", "--hostname", s.target.Hostname(), "--port", s.target.Port())
+	cmd.Dir = root
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.Env = append(os.Environ(), "OPENCODE_PASSWORD="+s.password, "OPENCODE_DISABLE_AUTOUPDATE=1", "OPENCODE_DISABLE_MODELS_FETCH=1", "OPENCODE_CONFIG_PROJECT_DISABLE=1")
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	process := &nativeProcess{generation: rand.Text(), source: source, cmd: cmd}
+	s.process = process
+	go func() {
+		_ = cmd.Wait()
+		s.mu.Lock()
+		s.transport.CloseIdleConnections()
+		s.process = nil
+		s.mu.Unlock()
+	}()
+	return process, nil
 }
-func Canonical(path string) string { p, _ := filepath.Abs(path); return p }
+
+func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.RLock()
+	process := s.process
+	ready := process != nil && process.ready
+	s.mu.RUnlock()
+	if !ready || s.probe(r.Context()) != process.generation {
+		http.Error(w, "native server unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set(GenerationHeader, process.generation)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) probe(ctx context.Context) string {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.target.JoinPath("/api/info").String(), nil)
+	if err != nil {
+		return ""
+	}
+	req.SetBasicAuth("opencode", s.password)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.process == nil {
+		return ""
+	}
+	resp, err := s.transport.RoundTrip(req)
+	if err != nil {
+		return ""
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	return s.process.generation
+}
+
+var errGeneration = errors.New("worker generation is not ready or no longer current")
+
+type generationTransport struct{ server *Server }
+
+func (t generationTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	s := t.server
+	// Hold the generation through dialing and response headers. The local port
+	// cannot pass an old request to a replacement while the socket is opened.
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	process := s.process
+	if process == nil || !process.ready || r.Context().Value(generationKey{}) != process.generation {
+		return nil, errGeneration
+	}
+	return s.transport.RoundTrip(r)
+}
+
+type generationKey struct{}

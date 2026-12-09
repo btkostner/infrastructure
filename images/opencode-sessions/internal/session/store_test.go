@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"sync"
 	"testing"
@@ -29,6 +30,9 @@ func testStore(t *testing.T) *Store {
 	}
 	if err = s.Migrate(ctx, migrations.Initial); err != nil {
 		t.Fatal(err)
+	}
+	if err = s.Migrate(ctx, migrations.Initial); err != nil {
+		t.Fatalf("reapplying schema migration: %v", err)
 	}
 	return s
 }
@@ -157,11 +161,11 @@ func TestLateDeleteFencesCreateBinding(t *testing.T) {
 	}
 	_ = <-bindResult // It may commit before DELETE, but can never undo the subsequent retirement.
 	retired, err := s.SessionRetired(ctx, root.ID, "ses_race")
-	if err != nil || !retired {
-		t.Fatalf("retired marker = %t, %v", retired, err)
+	if err != nil || retired {
+		t.Fatalf("pending delete retired marker = %t, %v", retired, err)
 	}
-	if _, err = s.ResolveSession(ctx, "ses_race"); err == nil {
-		t.Fatal("deleted session remained routable")
+	if _, err = s.ResolveSession(ctx, "ses_race"); err != nil {
+		t.Fatalf("pending delete hid session before native confirmation: %v", err)
 	}
 }
 
@@ -206,5 +210,130 @@ func TestAdmissionRacesExpiryWithoutCrossingTheFence(t *testing.T) {
 		if pending {
 			t.Fatal("expiry fenced a root with pending work")
 		}
+	}
+}
+func TestMutationReservationIsIdempotentAndFencesStaleActivity(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	root, err := s.Admit(ctx, "https://example.invalid/source", "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareTestRoot(t, s, root)
+	version, err := s.ActivityVersion(ctx, root.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := Mutation{Key: "request-1", Kind: "prompt", NativeID: "ses_one", Method: "POST", Path: "/session/ses_one/prompt", ContentType: "application/json", Body: []byte(`{"message":"hello"}`)}
+	first, err := s.EnqueueMutation(ctx, root.ID, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := s.EnqueueMutation(ctx, root.ID, m)
+	if err != nil || retry.ID != first.ID {
+		t.Fatalf("retry=%q want %q, err=%v", retry.ID, first.ID, err)
+	}
+	m.Body = []byte(`{"message":"different"}`)
+	if _, err = s.EnqueueMutation(ctx, root.ID, m); !errors.Is(err, ErrMutationConflict) {
+		t.Fatalf("conflicting retry error=%v", err)
+	}
+	if err = s.RecordActivity(ctx, root.ID, "", version, false); err == nil {
+		t.Fatal("stale native activity sample crossed an accepted mutation")
+	}
+	ops, err := s.PendingOperations(ctx, root.ID)
+	if err != nil || len(ops) != 1 || string(ops[0].Body) != `{"message":"hello"}` {
+		t.Fatalf("pending durable payload=%+v, err=%v", ops, err)
+	}
+}
+
+func TestDeleteIntentRemainsRoutableUntilNativeConfirmation(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	root, err := s.Admit(ctx, "https://example.invalid/source", "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareTestRoot(t, s, root)
+	payload := json.RawMessage(`{"id":"ses_delete","location":{"directory":"/work/root"}}`)
+	if _, _, err = s.ReserveSessionCreate(ctx, root.ID, "ses_delete", "", payload); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Bind(ctx, root.ID, "ses_delete", "", "/work/"+root.ID, payload); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.CompleteCreate(ctx, root.ID, "ses_delete", 200); err != nil {
+		t.Fatal(err)
+	}
+	op, err := s.RequestSessionDelete(ctx, root.ID, "ses_delete", "/api/session/ses_delete")
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := s.RequestSessionDelete(ctx, root.ID, "ses_delete", "/api/session/ses_delete")
+	if err != nil || retry.ID != op.ID {
+		t.Fatalf("delete retry=%q want %q, err=%v", retry.ID, op.ID, err)
+	}
+	if _, err = s.ResolveSession(ctx, "ses_delete"); err != nil {
+		t.Fatalf("pending delete was hidden before confirmation: %v", err)
+	}
+	claimed, err := s.ClaimOperation(ctx, op.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.MarkUncertain(ctx, claimed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.ResolveSession(ctx, "ses_delete"); err != nil {
+		t.Fatalf("uncertain delete was hidden before confirmation: %v", err)
+	}
+	if err = s.Observe(ctx, claimed, 404, json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.ResolveSession(ctx, "ses_delete"); err == nil {
+		t.Fatal("confirmed native deletion remained routable")
+	}
+}
+
+func TestWorktreeAdmissionRetryReturnsSameRoot(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	first, err := s.AdmitWorktree(ctx, "https://example.invalid/source", "project", "request-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := s.AdmitWorktree(ctx, "https://example.invalid/source", "project", "request-1")
+	if err != nil || retry.ID != first.ID {
+		t.Fatalf("retry=%q want %q, err=%v", retry.ID, first.ID, err)
+	}
+	other, err := s.AdmitWorktree(ctx, "https://example.invalid/source", "project", "request-2")
+	if err != nil || other.ID == first.ID {
+		t.Fatalf("distinct request=%q, err=%v", other.ID, err)
+	}
+}
+func TestSuspendRequiresFreshNativeIdleEvidence(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	root, err := s.Admit(ctx, "https://example.invalid/source", "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareTestRoot(t, s, root)
+	version, err := s.ActivityVersion(ctx, root.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.RecordActivity(ctx, root.ID, "", version, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(ctx, `UPDATE roots SET idle_since=clock_timestamp()-interval '3 minutes',observed_at=clock_timestamp()-interval '31 seconds' WHERE id=$1`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.BeginSuspend(ctx, root.ID); err != nil || ok {
+		t.Fatalf("stale observation suspended root: ok=%t err=%v", ok, err)
+	}
+	if _, err = s.db.Exec(ctx, `UPDATE roots SET observed_at=clock_timestamp() WHERE id=$1`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.BeginSuspend(ctx, root.ID); err != nil || !ok {
+		t.Fatalf("fresh idle observation failed to suspend: ok=%t err=%v", ok, err)
 	}
 }

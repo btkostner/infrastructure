@@ -20,7 +20,11 @@ type Root struct {
 }
 type Operation struct {
 	ID, RootID, Kind, Subject, State, Attempt, Generation string
+	RequestKey, NativeID, Method, Path, ContentType       string
 	Payload                                               json.RawMessage
+	Body                                                  []byte
+	Status                                                *int
+	Result                                                json.RawMessage
 	LeaseUntil                                            *time.Time
 }
 
@@ -116,7 +120,7 @@ func (s *Store) ClaimNext(ctx context.Context, rootID, generation string) (Opera
 		return Operation{}, pgx.ErrNoRows
 	}
 	var op Operation
-	e = tx.QueryRow(ctx, `SELECT id,root_id,kind,subject,payload,state,attempt,generation,lease_until FROM operations WHERE root_id=$1 AND state='queued' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`, rootID).Scan(&op.ID, &op.RootID, &op.Kind, &op.Subject, &op.Payload, &op.State, &op.Attempt, &op.Generation, &op.LeaseUntil)
+	e = tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE root_id=$1 AND state='queued' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`, rootID).Scan(&op.ID, &op.RootID, &op.Kind, &op.Subject, &op.Payload, &op.State, &op.Attempt, &op.Generation, &op.LeaseUntil, &op.RequestKey, &op.NativeID, &op.Method, &op.Path, &op.ContentType, &op.Body, &op.Status, &op.Result)
 	if e != nil {
 		return Operation{}, e
 	}
@@ -127,6 +131,9 @@ func (s *Store) ClaimNext(ctx context.Context, rootID, generation string) (Opera
 	op.Generation = generation
 	op.State = "running"
 	_, e = tx.Exec(ctx, `UPDATE operations SET state='running',attempt=$2,generation=$3,lease_until=clock_timestamp()+interval '30 seconds' WHERE id=$1`, op.ID, op.Attempt, generation)
+	if e == nil {
+		_, e = tx.Exec(ctx, `UPDATE roots SET idle_since=NULL,activity_version=activity_version+1 WHERE id=$1`, rootID)
+	}
 	if e != nil {
 		return Operation{}, e
 	}
@@ -136,14 +143,46 @@ func (s *Store) ClaimNext(ctx context.Context, rootID, generation string) (Opera
 	return op, nil
 }
 func (s *Store) Observe(ctx context.Context, op Operation, status int, result json.RawMessage) error {
-	tag, e := s.db.Exec(ctx, `UPDATE operations SET status=$4,result=$5,state=CASE WHEN $4 BETWEEN 200 AND 299 THEN 'done' WHEN $4 BETWEEN 400 AND 499 THEN 'done' ELSE 'uncertain' END,lease_until=NULL WHERE id=$1 AND attempt=$2 AND generation=$3`, op.ID, op.Attempt, op.Generation, status, result)
+	tx, e := s.db.Begin(ctx)
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback(ctx)
+	state := "uncertain"
+	var kind, rootID, subject string
+	if e = tx.QueryRow(ctx, `SELECT root_id FROM operations WHERE id=$1 AND attempt=$2 AND generation=$3`, op.ID, op.Attempt, op.Generation).Scan(&rootID); e != nil {
+		return e
+	}
+	if e = tx.QueryRow(ctx, `SELECT id FROM roots WHERE id=$1 FOR UPDATE`, rootID).Scan(&rootID); e != nil {
+		return e
+	}
+	if e = tx.QueryRow(ctx, `SELECT kind,root_id,subject FROM operations WHERE id=$1 AND attempt=$2 AND generation=$3 FOR UPDATE`, op.ID, op.Attempt, op.Generation).Scan(&kind, &rootID, &subject); e != nil {
+		return e
+	}
+	if kind == "delete" && (status >= 200 && status < 300 || status == 404) {
+		state = "done"
+	} else if status >= 200 && status < 300 {
+		state = "done"
+	}
+	tag, e := tx.Exec(ctx, `UPDATE operations SET status=$4,result=$5,state=$6,lease_until=NULL WHERE id=$1 AND attempt=$2 AND generation=$3`, op.ID, op.Attempt, op.Generation, status, result, state)
 	if e != nil {
 		return e
 	}
 	if tag.RowsAffected() != 1 {
 		return errors.New("stale operation observation")
 	}
-	return nil
+	if kind == "delete" && state == "done" {
+		if _, e = tx.Exec(ctx, `UPDATE sessions SET state='deleted',delete_pending=false WHERE id=$1 AND root_id=$2`, subject, rootID); e != nil {
+			return e
+		}
+		if _, e = tx.Exec(ctx, `UPDATE root_heads SET state='retired' WHERE root_id=$1 AND session_id=$2`, rootID, subject); e != nil {
+			return e
+		}
+	}
+	if _, e = tx.Exec(ctx, `UPDATE roots SET idle_since=NULL,activity_version=activity_version+1 WHERE id=$1`, rootID); e != nil {
+		return e
+	}
+	return tx.Commit(ctx)
 }
 func (s *Store) Enqueue(ctx context.Context, rootID, kind, subject string, payload json.RawMessage) (string, error) {
 	id, err := randomID()
@@ -165,7 +204,7 @@ func (s *Store) Enqueue(ctx context.Context, rootID, kind, subject string, paylo
 	if _, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,payload) VALUES($1,$2,$3,$4,$5)`, id, rootID, kind, subject, payload); err != nil {
 		return "", err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE roots SET idle_since=NULL,updated_at=clock_timestamp() WHERE id=$1`, rootID); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE roots SET idle_since=NULL,activity_version=activity_version+1,updated_at=clock_timestamp() WHERE id=$1`, rootID); err != nil {
 		return "", err
 	}
 	if err = tx.Commit(ctx); err != nil {
@@ -175,15 +214,22 @@ func (s *Store) Enqueue(ctx context.Context, rootID, kind, subject string, paylo
 }
 
 func (s *Store) CompleteDirect(ctx context.Context, id string, status int, uncertain bool) error {
-	state := "done"
-	if uncertain {
-		state = "uncertain"
-	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	var rootID string
+	if err = tx.QueryRow(ctx, `SELECT root_id FROM operations WHERE id=$1`, id).Scan(&rootID); err != nil {
+		return err
+	}
+	if err = tx.QueryRow(ctx, `SELECT id FROM roots WHERE id=$1 FOR UPDATE`, rootID).Scan(&rootID); err != nil {
+		return err
+	}
+	state := "accepted"
+	if uncertain || status < 200 || status >= 300 {
+		state = "uncertain"
+	}
 	tag, err := tx.Exec(ctx, `UPDATE operations SET state=$2,status=$3,lease_until=NULL WHERE id=$1 AND state='queued'`, id, state, status)
 	if err != nil {
 		return err
@@ -191,14 +237,8 @@ func (s *Store) CompleteDirect(ctx context.Context, id string, status int, uncer
 	if tag.RowsAffected() != 1 {
 		return errors.New("operation was already resolved or fenced")
 	}
-	if state == "done" {
-		var rootID string
-		if err = tx.QueryRow(ctx, `SELECT root_id FROM operations WHERE id=$1`, id).Scan(&rootID); err != nil {
-			return err
-		}
-		if _, err = tx.Exec(ctx, `UPDATE roots SET idle_since=clock_timestamp(),observed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','uncertain'))`, rootID); err != nil {
-			return err
-		}
+	if _, err = tx.Exec(ctx, `UPDATE roots SET idle_since=NULL,activity_version=activity_version+1 WHERE id=$1`, rootID); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }
@@ -227,7 +267,7 @@ func (s *Store) Bind(ctx context.Context, rootID, sessionID, parentID, directory
 			return errors.New("root session reservation was retired or replaced")
 		}
 	}
-	tag, err := tx.Exec(ctx, `UPDATE sessions SET state='ready',projection=$3 WHERE id=$1 AND root_id=$2 AND parent_id IS NOT DISTINCT FROM NULLIF($4,'') AND state='creating'`, sessionID, rootID, projection, parentID)
+	tag, err := tx.Exec(ctx, `UPDATE sessions SET state='ready',projection=$3 WHERE id=$1 AND root_id=$2 AND parent_id IS NOT DISTINCT FROM NULLIF($4,'') AND state='creating' AND delete_pending=false`, sessionID, rootID, projection, parentID)
 	if err != nil {
 		return err
 	}
@@ -251,7 +291,7 @@ func (s *Store) Bind(ctx context.Context, rootID, sessionID, parentID, directory
 	return tx.Commit(ctx)
 }
 func (s *Store) SetWorker(ctx context.Context, rootID, claimUID, sandboxUID, generation string) error {
-	tag, e := s.db.Exec(ctx, `UPDATE roots SET claim_uid=$2,sandbox_uid=$3,generation=$4,state='active',updated_at=clock_timestamp() WHERE id=$1 AND state NOT IN ('expiring','expired')`, rootID, claimUID, sandboxUID, generation)
+	tag, e := s.db.Exec(ctx, `UPDATE roots SET claim_uid=$2,sandbox_uid=$3,generation=$4,state='active',idle_since=NULL,observed_at=NULL,native_busy=false,activity_version=activity_version+1,updated_at=clock_timestamp() WHERE id=$1 AND state NOT IN ('expiring','expired')`, rootID, claimUID, sandboxUID, generation)
 	if e != nil {
 		return e
 	}
@@ -306,24 +346,12 @@ func (s *Store) RootByResourceName(ctx context.Context, name string) (Root, erro
 
 func (s *Store) CompletePrepare(ctx context.Context, rootID string) error {
 	_, err := s.db.Exec(ctx, `UPDATE operations SET state='done',lease_until=NULL WHERE root_id=$1 AND kind='prepare' AND state IN ('queued','uncertain')`, rootID)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.Exec(ctx, `UPDATE roots SET idle_since=clock_timestamp(),observed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1 AND state='active' AND phase='prepared'`, rootID)
 	return err
 }
-func (s *Store) Touch(ctx context.Context, rootID string, busy bool) error {
-	if busy {
-		_, e := s.db.Exec(ctx, `UPDATE roots SET idle_since=NULL,observed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1 AND state='active'`, rootID)
-		return e
-	}
-	_, e := s.db.Exec(ctx, `UPDATE roots SET idle_since=COALESCE(idle_since,clock_timestamp()),observed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1 AND state='active'`, rootID)
-	return e
-}
 func (s *Store) Demand(ctx context.Context, rootID string) (bool, error) {
-	var n int
-	e := s.db.QueryRow(ctx, `SELECT (SELECT count(*) FROM operations WHERE root_id=$1 AND state IN ('queued','running','uncertain')) + (SELECT count(*) FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity)`, rootID).Scan(&n)
-	return n > 0, e
+	var busy bool
+	err := s.db.QueryRow(ctx, `SELECT ((SELECT count(*) FROM operations WHERE root_id=$1 AND state IN ('queued','running','accepted','uncertain')) + (SELECT count(*) FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) > 0) OR (r.state='active' AND r.native_busy) FROM roots r WHERE r.id=$1`, rootID).Scan(&busy)
+	return busy, err
 }
 func (s *Store) IdleSince(ctx context.Context, rootID string) (*time.Time, error) {
 	var t *time.Time
@@ -345,7 +373,7 @@ func (s *Store) BeginSuspend(ctx context.Context, rootID string) (bool, error) {
 		return false, nil
 	}
 	var busy bool
-	e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','uncertain')) OR EXISTS(SELECT 1 FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity)`, rootID).Scan(&busy)
+	e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','accepted','uncertain')) OR EXISTS(SELECT 1 FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) OR native_busy OR observed_at IS NULL OR observed_at < clock_timestamp()-interval '30 seconds' FROM roots WHERE id=$1`, rootID).Scan(&busy)
 	if e != nil {
 		return false, e
 	}
@@ -400,21 +428,17 @@ func (s *Store) Wake(ctx context.Context, rootID string) error {
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE roots SET state='active',idle_since=NULL,observed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1`, rootID); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE roots SET state='active',idle_since=NULL,observed_at=NULL,activity_version=activity_version+1,updated_at=clock_timestamp() WHERE id=$1`, rootID); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,payload) VALUES($1,$2,'prompt','wake','{}')`, id, rootID); err != nil {
+	if _, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,payload) VALUES($1,$2,'wake','wake','{}')`, id, rootID); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
 func (s *Store) CompleteWake(ctx context.Context, rootID string) error {
-	_, err := s.db.Exec(ctx, `UPDATE operations SET state='done',lease_until=NULL WHERE root_id=$1 AND kind='prompt' AND subject='wake' AND state IN ('queued','uncertain')`, rootID)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.Exec(ctx, `UPDATE roots SET idle_since=clock_timestamp(),observed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1 AND state='active' AND NOT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','uncertain'))`, rootID)
+	_, err := s.db.Exec(ctx, `UPDATE operations SET state='done',lease_until=NULL WHERE root_id=$1 AND kind='wake' AND state IN ('queued','uncertain')`, rootID)
 	return err
 }
 func (s *Store) BeginExpiry(ctx context.Context, rootID string) (Root, bool, error) {
@@ -432,7 +456,7 @@ func (s *Store) BeginExpiry(ctx context.Context, rootID string) (Root, bool, err
 		return r, false, nil
 	}
 	var busy bool
-	e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','uncertain')) OR EXISTS(SELECT 1 FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity)`, rootID).Scan(&busy)
+	e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','accepted','uncertain')) OR EXISTS(SELECT 1 FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) OR native_busy FROM roots WHERE id=$1`, rootID).Scan(&busy)
 	if e != nil {
 		return Root{}, false, e
 	}
@@ -464,8 +488,14 @@ func (s *Store) FinishExpiry(ctx context.Context, rootID string) error {
 	return nil
 }
 func (s *Store) RememberResource(ctx context.Context, kind, id, rootID, generation string) error {
-	_, e := s.db.Exec(ctx, `INSERT INTO resources(kind,id,root_id,generation) VALUES($1,$2,$3,$4) ON CONFLICT(kind,id) DO UPDATE SET root_id=EXCLUDED.root_id,generation=EXCLUDED.generation`, kind, id, rootID, generation)
-	return e
+	tag, e := s.db.Exec(ctx, `INSERT INTO resources(kind,id,root_id,generation) VALUES($1,$2,$3,$4) ON CONFLICT(kind,id) DO UPDATE SET generation=EXCLUDED.generation WHERE resources.root_id=EXCLUDED.root_id`, kind, id, rootID, generation)
+	if e != nil {
+		return e
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("resource ID already belongs to another root")
+	}
+	return nil
 }
 func (s *Store) Resources(ctx context.Context, rootID string) (map[string]string, error) {
 	rows, e := s.db.Query(ctx, `SELECT kind,id FROM resources WHERE root_id=$1`, rootID)
@@ -488,12 +518,27 @@ func (s *Store) Stats(ctx context.Context) (active, queued int, e error) {
 	return
 }
 func (s *Store) MarkUncertain(ctx context.Context, op Operation) error {
-	tag, e := s.db.Exec(ctx, `UPDATE operations SET state='uncertain',lease_until=NULL WHERE id=$1 AND attempt=$2 AND generation=$3`, op.ID, op.Attempt, op.Generation)
+	tx, e := s.db.Begin(ctx)
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback(ctx)
+	var rootID string
+	if e = tx.QueryRow(ctx, `SELECT root_id FROM operations WHERE id=$1 AND attempt=$2 AND generation=$3`, op.ID, op.Attempt, op.Generation).Scan(&rootID); e != nil {
+		return e
+	}
+	if e = tx.QueryRow(ctx, `SELECT id FROM roots WHERE id=$1 FOR UPDATE`, rootID).Scan(&rootID); e != nil {
+		return e
+	}
+	tag, e := tx.Exec(ctx, `UPDATE operations SET state='uncertain',lease_until=NULL WHERE id=$1 AND attempt=$2 AND generation=$3`, op.ID, op.Attempt, op.Generation)
 	if e != nil {
 		return e
 	}
 	if tag.RowsAffected() != 1 {
 		return errors.New("stale operation attempt")
 	}
-	return nil
+	if _, e = tx.Exec(ctx, `UPDATE roots SET idle_since=NULL,activity_version=activity_version+1 WHERE id=$1`, rootID); e != nil {
+		return e
+	}
+	return tx.Commit(ctx)
 }

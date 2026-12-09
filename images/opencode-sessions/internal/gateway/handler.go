@@ -1,537 +1,625 @@
 package gateway
-
 import (
 	"context"
-	"crypto/hmac"
+	"bufio"
 	"crypto/sha256"
+	"crypto/hmac"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"io"
+	"errors"
+	"net"
 	"net/http"
 	"net/url"
+	"net/http/httputil"
 	"path"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/platform"
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/session"
+	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/worker"
 )
 
 type Config struct{ FrontURL, FrontPassword, WorkerMaster, Projects, PilotURL string }
 type Handler struct {
-	store       *session.Store
-	bridge      *platform.Bridge
-	cfg         Config
-	client      *http.Client
-	roots       map[string]string
-	directories map[string]string
+	store *session.Store
+	bridge *platform.Bridge
+	cfg Config
+	client *http.Client
+	sources map[string]string
 }
 
 func New(store *session.Store, b *platform.Bridge, c Config) *Handler {
-	return &Handler{store: store, bridge: b, cfg: c, client: &http.Client{Timeout: 0}, roots: map[string]string{}, directories: map[string]string{}}
+	var sources map[string]string
+	_ = json.Unmarshal([]byte(c.Projects), &sources)
+	return &Handler{store: store, bridge: b, cfg: c, sources: sources,
+		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 
-var sessionPath = regexp.MustCompile(`^/api/(?:experimental/)?session/(ses[^/]+)(?:/|$)`)
+const pollInterval = 250 * time.Millisecond
+var resourceID = regexp.MustCompile(`^/api/(?:experimental/)?(blob|pty|persistent-pty|shell)/([^/]+)`)
+var sessionPath = regexp.MustCompile(`^/api/(?:experimental/)?session/([^/]+)`)
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/healthz" {
-		w.WriteHeader(204)
-		return
-	}
+	if r.URL.Path == "/healthz" { w.WriteHeader(http.StatusNoContent); return }
 	if r.URL.Path == "/readyz" {
-		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
-		defer cancel()
-		if _, _, e := h.store.Stats(ctx); e != nil {
-			http.Error(w, e.Error(), 503)
-			return
-		}
-		w.WriteHeader(204)
-		return
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second); defer cancel()
+		if _, _, err := h.store.Stats(ctx); err != nil { http.Error(w, err.Error(), http.StatusServiceUnavailable); return }
+		w.WriteHeader(http.StatusNoContent); return
 	}
-	if !authenticated(r, h.cfg.FrontPassword) {
-		w.Header().Set("WWW-Authenticate", `Basic realm="OpenCode"`)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	if r.URL.Path == "/api/worktree" && r.Method == "POST" {
-		h.createWorktree(w, r)
-		return
-	}
+	if !validRoutePath(r.URL) { http.Error(w, "invalid route path", http.StatusBadRequest); return }
+	if isPairingRedemption(r) { h.front(w, r, "", true); return }
+	if !h.authorized(r) && !hasPTYTicket(r) { unauthorized(w, r); return }
 	h.route(w, r)
 }
-func (h *Handler) createWorktree(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		ProjectID string `json:"projectID"`
-		From      string `json:"from"`
-		Name      string `json:"name"`
-	}
-	if e := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&input); e != nil {
-		http.Error(w, "invalid worktree request", 400)
-		return
-	}
-	var sources map[string]string
-	if e := json.Unmarshal([]byte(h.cfg.Projects), &sources); e != nil {
-		http.Error(w, "invalid project catalog", 500)
-		return
-	}
-	source, ok := sources[input.From]
-	if !ok || source == "" {
-		http.Error(w, "unknown project source", 404)
-		return
-	}
-	root, e := h.store.Admit(r.Context(), source, input.ProjectID)
-	if e != nil {
-		http.Error(w, e.Error(), 500)
-		return
-	}
-	if e = h.bridge.EnsureScaleTarget(r.Context(), root); e != nil {
-		http.Error(w, e.Error(), 502)
-		return
-	}
-	if _, _, e = h.bridge.EnsureClaim(r.Context(), root); e != nil {
-		http.Error(w, e.Error(), 502)
-		return
-	}
-	ip, sandbox, uid, podUID, e := h.bridge.ResolveReadyWorker(r.Context(), root)
-	if e != nil {
-		http.Error(w, e.Error(), 503)
-		return
-	}
-	if e = h.store.SetWorker(r.Context(), root.ID, uid, sandbox, podUID); e != nil {
-		http.Error(w, e.Error(), 502)
-		return
-	}
-	password := h.password(root.ID)
-	body := map[string]string{"id": root.ID, "source": source, "projectID": input.ProjectID, "password": password}
-	raw, _ := json.Marshal(body)
-	req, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://"+ip+":4097/init", strings.NewReader(string(raw)))
-	req.Header.Set("content-type", "application/json")
-	req.SetBasicAuth("opencode-coordinator", password)
-	resp, e := h.client.Do(req)
-	if e != nil {
-		http.Error(w, e.Error(), 502)
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		http.Error(w, "worker initialization failed", 502)
-		return
-	}
-	nativeRoot := "/data/worktrees/" + root.ID
-	route, err := h.native(r.Context(), ip, "GET", "/api/location", nil, password)
-	if err != nil {
-		http.Error(w, err.Error(), 502)
-		return
-	}
-	var location map[string]any
-	_ = json.NewDecoder(route.Body).Decode(&location)
-	_ = route.Body.Close()
-	project, _ := location["project"].(map[string]any)
-	if id, ok := project["id"].(string); ok {
-		input.ProjectID = id
-	}
-	if input.ProjectID == "" {
-		http.Error(w, "worker did not resolve project ID", 502)
-		return
-	}
-	payload := map[string]any{"projectID": input.ProjectID, "from": "/data/source", "directory": nativeRoot, "name": path.Base(root.ID)}
-	result, err := h.native(r.Context(), ip, "POST", "/api/worktree", payload, password)
-	if err != nil {
-		http.Error(w, err.Error(), 502)
-		return
-	}
-	defer result.Body.Close()
-	var worktree struct {
-		Directory string `json:"directory"`
-	}
-	if e = json.NewDecoder(result.Body).Decode(&worktree); e != nil || worktree.Directory == "" {
-		http.Error(w, "invalid native worktree response", 502)
-		return
-	}
-	if e = h.store.BindWorktree(r.Context(), root.ID, worktree.Directory, nativeRoot); e != nil {
-		http.Error(w, e.Error(), 409)
-		return
-	}
-	if e = h.store.CompletePrepare(r.Context(), root.ID); e != nil {
-		http.Error(w, e.Error(), 500)
-		return
-	}
-	_ = uid
-	h.directories[worktree.Directory] = root.ID
-	w.Header().Set("content-type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{"directory": worktree.Directory})
-}
+
 func (h *Handler) route(w http.ResponseWriter, r *http.Request) {
-	directory, e := directoryOf(r)
-	if e != nil {
-		http.Error(w, e.Error(), 400)
-		return
+	if r.URL.Path == "/api/session/active" && r.Method == http.MethodGet { h.listActive(w, r); return }
+	if r.URL.Path == "/api/event" { if r.Method == http.MethodGet { h.events(w, r) } else { http.Error(w, "event stream is read-only", http.StatusMethodNotAllowed) }; return }
+	if r.URL.Path == "/api/worktree" {
+		if r.Method == http.MethodPost { h.createWorktree(w, r); return }
+		if r.Method != http.MethodGet { http.Error(w, "unsupported worktree operation", http.StatusNotImplemented); return }
 	}
+	if r.URL.Path == "/api/session" && r.Method != http.MethodGet && r.Method != http.MethodPost { http.Error(w, "unsupported session collection operation", http.StatusNotImplemented); return }
+	directory, err := directoryOf(r)
+	if err != nil { http.Error(w, err.Error(), http.StatusBadRequest); return }
 	m := sessionPath.FindStringSubmatch(r.URL.Path)
 	var owner session.Root
+	var resourceGeneration string
 	if len(m) > 1 {
-		owner, e = h.store.ResolveSession(r.Context(), m[1])
-		if e != nil {
-			http.Error(w, "unknown session", 404)
-			return
+		if r.Method == http.MethodDelete && r.URL.Path == "/api/session/"+m[1] {
+			owner, err = h.store.ResolveSessionForDelete(r.Context(), m[1])
+		} else {
+			owner, err = h.store.ResolveSession(r.Context(), m[1])
 		}
+		if err != nil { http.Error(w, "unknown session", http.StatusNotFound); return }
 	}
 	if directory != "" {
-		byDirectory, err := h.store.ResolveDirectory(r.Context(), directory)
-		if err != nil {
-			http.Error(w, "unknown directory", 404)
-			return
+		byDirectory, e := h.store.ResolveDirectory(r.Context(), directory)
+		if e != nil { // The configured seed is a front-only, read-only location.
+			if directory == h.seedDirectory() && owner.ID == "" && isReadOnlyMethod(r.Method) { h.front(w, r, directory, false); return }
+			http.Error(w, "unknown directory", http.StatusNotFound); return
 		}
-		if owner.ID != "" && owner.ID != byDirectory.ID {
-			http.Error(w, "session and directory conflict", 409)
-			return
-		}
+		if owner.ID != "" && owner.ID != byDirectory.ID { http.Error(w, "session and directory conflict", http.StatusConflict); return }
 		owner = byDirectory
 	}
-	if r.URL.Path == "/api/session" && r.Method == "POST" {
-		h.createSession(w, r, directory)
-		return
-	}
-	if r.Method == http.MethodDelete && len(m) > 1 && r.URL.Path == "/api/session/"+m[1] && owner.ID != "" {
-		if err := h.store.RetireSession(r.Context(), owner.ID, m[1]); err != nil {
-			http.Error(w, err.Error(), http.StatusConflict)
+	if r.URL.Path == "/api/session" && r.Method == http.MethodGet { h.listSessions(w, r, owner.ID); return }
+	if r.URL.Path == "/api/session/active" && r.Method == http.MethodGet && owner.ID == "" { h.listActive(w, r); return }
+	if r.URL.Path == "/api/worktree" && r.Method == http.MethodGet && owner.ID == "" { h.worktrees(w, r); return }
+	if r.URL.Path == "/api/session" && r.Method == http.MethodPost { h.createSession(w, r, directory); return }
+	if id := resourceID.FindStringSubmatch(r.URL.Path); len(id) == 3 {
+		resourceOwner, generation, e := h.store.ResolveResource(r.Context(), resourceKind(id[1]), id[2])
+		if e != nil { http.Error(w, "unknown owned resource", http.StatusNotFound); return }
+		if owner.ID != "" && owner.ID != resourceOwner.ID { http.Error(w, "resource and location conflict", http.StatusConflict); return }
+		owner, resourceGeneration = resourceOwner, generation
+	} else if owner.ID == "" {
+		if resourcePath(r.URL.Path) || isWorkerOnlyRoute(r.URL.Path) || strings.HasPrefix(r.URL.Path, "/api/experimental/blob") || strings.HasPrefix(r.URL.Path, "/api/session/") || strings.HasPrefix(r.URL.Path, "/api/experimental/session/") {
+			http.Error(w, "route requires an explicit owned location or resource", http.StatusBadRequest)
 			return
 		}
-	}
-	if owner.ID == "" {
-		if resourcePath(r.URL.Path) {
-			http.Error(w, "filesystem and VCS requests require an explicit owned directory", http.StatusBadRequest)
-			return
-		}
-		h.front(w, r)
+		h.front(w, r, "", false)
 		return
 	}
-	if err := h.store.Wake(r.Context(), owner.ID); err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
-		return
+	var mutation *session.Operation
+	if r.Method == http.MethodDelete && len(m) > 1 && r.URL.Path == "/api/session/"+m[1] {
+		op, e := h.store.RequestSessionDelete(r.Context(), owner.ID, m[1], r.URL.Path)
+		if e != nil { http.Error(w, e.Error(), http.StatusConflict); return }
+		mutation = &op
+	} else if !isReadOnlyMethod(r.Method) {
+		body, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
+		if e != nil { http.Error(w, "invalid mutation body", 400); return }
+		var fields map[string]any
+		_ = json.Unmarshal(body, &fields)
+		nativeID, _ := fields["id"].(string)
+		key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+		kind, subject := "mutation", ""
+		if len(m) > 1 { subject = m[1] }
+		if strings.HasSuffix(r.URL.Path, "/prompt") { kind = "prompt"; if key == "" { key = nativeID }; if nativeID == "" { http.Error(w, "prompt mutation requires a native message ID", 400); return } }
+		if strings.HasSuffix(r.URL.Path, "/fork") { kind = "fork" }
+		if key == "" { http.Error(w, "Idempotency-Key is required for native mutations", 400); return }
+		op, e := h.store.EnqueueMutation(r.Context(), owner.ID, session.Mutation{Key:key, Kind:kind, Subject:subject, NativeID:nativeID, Method:r.Method, Path:r.URL.RequestURI(), ContentType:r.Header.Get("Content-Type"), Body:body})
+		if e != nil { http.Error(w, e.Error(), http.StatusConflict); return }
+		mutation = &op
 	}
+	if mutation != nil && mutation.Kind == "delete" {
+		if err := h.store.Wake(r.Context(), owner.ID); err != nil { http.Error(w, err.Error(), http.StatusConflict); return }
+		op, e := h.waitOperation(r.Context(), mutation.ID)
+		if e != nil { http.Error(w, "session deletion is pending", http.StatusServiceUnavailable); return }
+		if op.Status == nil || (*op.Status < 200 || *op.Status >= 300) && *op.Status != http.StatusNotFound { http.Error(w, "native session deletion failed", http.StatusBadGateway); return }
+		w.WriteHeader(http.StatusNoContent); return
+	}
+	if err := h.store.Wake(r.Context(), owner.ID); err != nil { http.Error(w, err.Error(), http.StatusConflict); return }
 	current, err := h.store.Root(r.Context(), owner.ID)
-	if err != nil {
-		http.Error(w, err.Error(), 503)
+	if err != nil { http.Error(w, err.Error(), http.StatusServiceUnavailable); return }
+	ip, _, _, generation, err := h.bridge.ResolveReadyWorker(r.Context(), current)
+	if err != nil { http.Error(w, "owned worker unavailable", http.StatusServiceUnavailable); return }
+	if resourceGeneration != "" && resourceGeneration != generation { http.Error(w, "resource generation fenced", http.StatusConflict); return }
+	if !generationMatches(current.Generation, generation) { http.Error(w, "worker generation fenced", http.StatusConflict); return }
+	if current.Generation == "" || generation != current.Generation {
+		http.Error(w, "worker generation is not durably adopted", http.StatusServiceUnavailable)
 		return
 	}
-	if owner.State == "parked" || owner.State == "suspending" {
-		if err = h.bridge.SetOperatingMode(r.Context(), current, "Running"); err != nil {
-			http.Error(w, "worker wake pending", 503)
-			return
-		}
-	}
-	ip, sandbox, _, podUID, err := h.bridge.ResolveReadyWorker(r.Context(), current)
-	if err != nil {
-		http.Error(w, "owned worker unavailable", 503)
+	if mutation != nil {
+		op, e := h.waitOperation(r.Context(), mutation.ID)
+		if e != nil { http.Error(w, "native mutation is pending", http.StatusServiceUnavailable); return }
+		status := http.StatusNoContent
+		if op.Status != nil { status = *op.Status }
+		if len(op.Result) > 0 { w.Header().Set("Content-Type", "application/json") }
+		w.WriteHeader(status)
+		if len(op.Result) > 0 { _, _ = w.Write(op.Result) }
 		return
 	}
-	if current.SandboxUID != "" && sandbox != current.SandboxUID {
-		http.Error(w, "worker sandbox incarnation changed", 409)
-		return
-	}
-	if !generationMatches(current.Generation, podUID) {
-		http.Error(w, "worker generation fenced", 409)
-		return
-	}
-	request := r
-	if directory != "" {
-		request = r.Clone(r.Context())
-		request.URL = new(url.URL)
-		*request.URL = *r.URL
-		query := request.URL.Query()
-		query.Del("directory")
-		query.Set("location[directory]", directory)
-		request.URL.RawQuery = query.Encode()
-	}
-	var operationID string
-	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
-		operationID, err = h.store.Enqueue(r.Context(), owner.ID, "prompt", r.URL.Path, []byte("{}"))
-		if err != nil {
-			http.Error(w, err.Error(), 409)
-			return
-		}
-	}
-	h.proxy(w, request, ip, h.password(owner.ID), operationID)
+	request := withLocation(r, directory)
+	h.proxy(w, request, ip, current.ID, current.Generation)
 }
-func (h *Handler) createSession(w http.ResponseWriter, r *http.Request, directory string) {
-	var payload map[string]any
-	if e := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&payload); e != nil {
-		http.Error(w, "invalid session payload", 400)
-		return
-	}
-	location, _ := payload["location"].(map[string]any)
-	if d, ok := location["directory"].(string); ok {
-		if directory != "" && directory != d {
-			http.Error(w, "conflicting directory selectors", 400)
-			return
+
+func (h *Handler) PrepareWorktree(ctx context.Context, root session.Root) error {
+	if root.Phase == "prepared" { return nil }
+	sourceFound := false
+	for _, source := range h.sources { if source == root.Source { sourceFound = true; break } }
+	if !sourceFound || root.Source == "" { return errors.New("worktree source is not in the configured project catalog") }
+	ip, _, _, generation, err := h.bridge.ResolveReadyWorker(ctx, root)
+	if err != nil { return err }
+	if root.Generation == "" || root.Generation != generation { return errors.New("worktree preparation generation is not durably adopted") }
+	password := worker.Secret(h.cfg.WorkerMaster, root.ID)
+	location, err := h.native(ctx, ip, http.MethodGet, "/api/location", nil, root.ID, generation, password)
+	if err != nil { return err }; defer location.Body.Close()
+	if location.StatusCode != http.StatusOK { return errors.New("worker location is not ready") }
+	var loc struct { Project map[string]any `json:"project"` }
+	if err = json.NewDecoder(location.Body).Decode(&loc); err != nil { return err }
+	projectID, _ := loc.Project["id"].(string)
+	if projectID == "" { return errors.New("worker did not resolve project ID") }
+	nativeRoot := "/data/worktrees/" + root.ID
+	expectedDirectory := path.Join(nativeRoot, path.Base(root.ID))
+	inventory, err := h.native(ctx, ip, http.MethodGet, "/api/worktree?projectID="+url.QueryEscape(projectID), nil, root.ID, generation, password)
+	if err != nil { return err }
+	if inventory.StatusCode != http.StatusOK { inventory.Body.Close(); return errors.New("native worktree inventory is unavailable") }
+	var existing []struct { Directory string `json:"directory"` }
+	err = json.NewDecoder(inventory.Body).Decode(&existing)
+	inventory.Body.Close()
+	if err != nil { return err }
+	for _, entry := range existing {
+		if entry.Directory != expectedDirectory { continue }
+		check, e := h.native(ctx, ip, http.MethodGet, "/api/location?location%5Bdirectory%5D="+url.QueryEscape(expectedDirectory), nil, root.ID, generation, password)
+		if e != nil { return e }
+		var actual struct { Directory string `json:"directory"`; Project map[string]any `json:"project"` }
+		decodeErr := json.NewDecoder(check.Body).Decode(&actual); check.Body.Close()
+		if decodeErr != nil || check.StatusCode != http.StatusOK || actual.Directory != expectedDirectory || actual.Project["id"] != projectID {
+			return errors.New("existing native worktree does not match its reserved root")
 		}
-		directory = d
+		if err = h.store.BindWorktree(ctx, root.ID, expectedDirectory, nativeRoot); err != nil { return err }
+		return h.store.CompletePrepare(ctx, root.ID)
 	}
-	var root session.Root
-	var e error
-	if directory != "" {
-		root, e = h.store.ResolveDirectory(r.Context(), directory)
-	} else if parent, ok := payload["parentID"].(string); ok && parent != "" {
-		root, e = h.store.ResolveSession(r.Context(), parent)
-	} else {
-		http.Error(w, "session creation requires a prepared worktree", 400)
-		return
+	response, err := h.native(ctx, ip, http.MethodPost, "/api/worktree", map[string]any{"projectID": projectID, "from": "/data/source", "directory": nativeRoot, "name": path.Base(root.ID)}, root.ID, generation, password)
+	if err != nil { return err }; defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 { return errors.New("native worktree creation failed") }
+	var result struct { Directory string `json:"directory"` }
+	if err = json.NewDecoder(response.Body).Decode(&result); err != nil || result.Directory == "" { return errors.New("invalid native worktree response") }
+	if err = h.store.BindWorktree(ctx, root.ID, result.Directory, nativeRoot); err != nil { return err }
+	return h.store.CompletePrepare(ctx, root.ID)
+}
+func (h *Handler) createWorktree(w http.ResponseWriter, r *http.Request) {
+	directory, err := directoryOf(r)
+	if err != nil || directory != "" { http.Error(w, "worktree admission does not accept a directory selector", http.StatusBadRequest); return }
+	var input struct {
+		ProjectID string `json:"projectID"`
+		From string `json:"from"`
+		Name string `json:"name"`
+		Branch string `json:"branch"`
+		Directory string `json:"directory"`
 	}
-	if e != nil {
-		http.Error(w, "unknown root location", 404)
-		return
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&input); err != nil { http.Error(w, "invalid worktree request", 400); return }
+	if input.From == "" { input.From = h.seedDirectory() }
+	if input.ProjectID == "" { http.Error(w, "projectID is required", 400); return }
+	if input.Name != "" || input.Branch != "" || input.Directory != "" { http.Error(w, "custom worktree name, branch, and directory are not supported", 400); return }
+	source, ok := h.sources[input.From]
+	if !ok || source == "" { http.Error(w, "unknown project source", 404); return }
+	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if key == "" { http.Error(w, "Idempotency-Key is required", 400); return }
+	root, err := h.store.AdmitWorktree(r.Context(), source, input.ProjectID, key)
+	if err != nil { http.Error(w, err.Error(), 409); return }
+	ticker := time.NewTicker(pollInterval); defer ticker.Stop()
+	for {
+		current, e := h.store.Root(r.Context(), root.ID)
+		if e != nil { http.Error(w, e.Error(), 503); return }
+		if current.Phase == "prepared" && current.Directory != "" { writeJSON(w, 200, map[string]string{"directory": current.Directory}); return }
+		if current.Phase == "failed" { http.Error(w, "worktree preparation failed", 502); return }
+		select { case <-r.Context().Done(): http.Error(w, "worktree preparation continues; retry with the same Idempotency-Key", 503); return; case <-ticker.C: }
 	}
-	if parent, ok := payload["parentID"].(string); ok && parent != "" {
-		p, err := h.store.ResolveSession(r.Context(), parent)
-		if err != nil || p.ID != root.ID {
-			http.Error(w, "parent belongs to another root", 409)
-			return
+}
+
+
+func (h *Handler) ReconcileWork(ctx context.Context, root session.Root) error {
+	if root.Phase != "prepared" || root.State != "active" { return nil }
+	ip, _, _, generation, err := h.bridge.ResolveReadyWorker(ctx, root)
+	if err != nil { return err }
+	if root.Generation == "" || root.Generation != generation { return errors.New("worker generation is not durably adopted") }
+	password := worker.Secret(h.cfg.WorkerMaster, root.ID)
+	ops, err := h.store.PendingOperations(ctx, root.ID)
+	if err != nil { return err }
+	for _, op := range ops {
+		if err := ctx.Err(); err != nil { return err }
+		if op.State == "uncertain" || op.State == "accepted" { continue }
+		claimed, err := h.store.ClaimOperation(ctx, op.ID, generation)
+		if err != nil { continue }
+		resp, err := h.nativeRequest(ctx, ip, claimed.Method, claimed.Path, claimed.Body, claimed.ContentType, root.ID, generation, password)
+		if err != nil { _ = h.store.MarkUncertain(ctx, claimed); continue }
+		body, readErr := io.ReadAll(resp.Body); resp.Body.Close()
+		if readErr != nil { _ = h.store.MarkUncertain(ctx, claimed); continue }
+		if claimed.Kind == "create" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			var result struct { Data struct { ID string `json:"id"`; ParentID string `json:"parentID"`; Location struct { Directory string `json:"directory"` } `json:"location"` } `json:"data"` }
+			if json.Unmarshal(body, &result) != nil || result.Data.ID != claimed.Subject || result.Data.Location.Directory == "" {
+				_ = h.store.MarkUncertain(ctx, claimed)
+				continue
+			}
+			if err = h.store.Bind(ctx, root.ID, result.Data.ID, result.Data.ParentID, result.Data.Location.Directory, body); err != nil { return err }
+			if err = h.store.CompleteCreate(ctx, root.ID, result.Data.ID, resp.StatusCode); err != nil { return err }
+			continue
 		}
-	}
-	payload["location"] = map[string]any{"directory": root.Directory}
-	raw, _ := json.Marshal(payload)
-	sessionID, ok := payload["id"].(string)
-	if !ok || sessionID == "" {
-		http.Error(w, "session create requires a client-generated ID", 400)
-		return
-	}
-	parentID, _ := payload["parentID"].(string)
-	opID, reservation, e := h.store.ReserveSessionCreate(r.Context(), root.ID, sessionID, parentID, raw)
-	if e != nil {
-		http.Error(w, e.Error(), 409)
-		return
-	}
-	if reservation == "ready" {
-		ip, _, _, _, err := h.bridge.ResolveReadyWorker(r.Context(), root)
-		if err != nil {
-			http.Error(w, "owned worker unavailable", 503)
-			return
+		if claimed.Kind == "fork" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			var result struct { Data struct { ID string `json:"id"`; ParentID string `json:"parentID"` } `json:"data"` }
+			if json.Unmarshal(body, &result) != nil || result.Data.ID == "" || result.Data.ParentID != claimed.Subject {
+				_ = h.store.MarkUncertain(ctx, claimed)
+				continue
+			}
+			if err = h.store.BindFork(ctx, root.ID, result.Data.ID, result.Data.ParentID, body); err != nil { return err }
 		}
-		resp, err := h.native(r.Context(), ip, http.MethodGet, "/api/session/"+url.PathEscape(sessionID), nil, h.password(root.ID))
-		if err != nil {
-			http.Error(w, err.Error(), 502)
-			return
-		}
-		defer resp.Body.Close()
-		copyResponse(w, resp)
-		return
-	}
-	ip, _, _, _, e := h.bridge.ResolveReadyWorker(r.Context(), root)
-	if e != nil {
-		http.Error(w, e.Error(), 503)
-		return
-	}
-	resp, e := h.native(r.Context(), ip, r.Method, r.URL.RequestURI(), payload, h.password(root.ID))
-	if e != nil {
-		_ = h.store.CompleteDirect(context.Background(), opID, 0, true)
-		http.Error(w, e.Error(), 502)
-		return
-	}
-	defer resp.Body.Close()
-	body, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		_ = h.store.CompleteDirect(context.Background(), opID, resp.StatusCode, true)
-		http.Error(w, readErr.Error(), 502)
-		return
-	}
-	var result struct {
-		Data struct {
-			ID       string `json:"id"`
-			Location struct {
-				Directory string `json:"directory"`
-			} `json:"location"`
-			ParentID string `json:"parentID"`
-		} `json:"data"`
-	}
-	if e = json.Unmarshal(body, &result); e != nil || result.Data.ID != sessionID || result.Data.ParentID != parentID || result.Data.Location.Directory != root.Directory {
-		_ = h.store.CompleteDirect(context.Background(), opID, resp.StatusCode, true)
-		http.Error(w, "invalid native session binding", 502)
-		return
-	}
-	if e = h.store.Bind(r.Context(), root.ID, result.Data.ID, result.Data.ParentID, root.Directory, body); e != nil {
-		retired, stateErr := h.store.SessionRetired(context.Background(), root.ID, sessionID)
-		if stateErr == nil && retired {
-			cleanup, cleanupErr := h.native(context.Background(), ip, http.MethodDelete, "/api/session/"+url.PathEscape(sessionID), nil, h.password(root.ID))
-			if cleanupErr == nil {
-				cleanup.Body.Close()
-				_ = h.store.CompleteCreate(context.Background(), root.ID, sessionID, http.StatusConflict)
+		if claimed.Kind == "mutation" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if err = h.rememberCreatedResource(ctx, root.ID, generation, claimed.Path, body); err != nil { return err }
+			if claimed.Method == http.MethodPatch {
+				if match := sessionPath.FindStringSubmatch(claimed.Path); len(match) > 1 {
+					snapshot, e := h.native(ctx, ip, http.MethodGet, "/api/session/"+url.PathEscape(match[1]), nil, root.ID, generation, password)
+					if e == nil {
+						projection, readErr := io.ReadAll(snapshot.Body); snapshot.Body.Close()
+						if readErr == nil && snapshot.StatusCode == http.StatusOK { _ = h.store.RefreshSessionProjection(ctx, root.ID, match[1], projection) }
+					}
+				}
 			}
 		}
-		http.Error(w, e.Error(), 409)
-		return
+		if claimed.Kind == "prompt" && resp.StatusCode >= 200 && resp.StatusCode < 300 { err = h.store.AcceptOperation(ctx, claimed, resp.StatusCode, body) } else { err = h.store.Observe(ctx, claimed, resp.StatusCode, body) }
+		if err != nil { return err }
 	}
-	if e = h.store.CompleteCreate(r.Context(), root.ID, sessionID, resp.StatusCode); e != nil {
-		http.Error(w, e.Error(), 502)
-		return
+	version, err := h.store.ActivityVersion(ctx, root.ID, generation)
+	if err != nil { return err }
+	activeResp, err := h.native(ctx, ip, http.MethodGet, "/api/session/active", nil, root.ID, generation, password)
+	if err != nil { return err }; defer activeResp.Body.Close()
+	if activeResp.StatusCode != http.StatusOK { return errors.New("native session activity sample failed") }
+	var active struct { Data map[string]json.RawMessage `json:"data"` }
+	if err = json.NewDecoder(activeResp.Body).Decode(&active); err != nil { return err }
+	busy := len(active.Data) > 0
+	sessions, err := h.store.ListSessions(ctx, root.ID)
+	if err != nil { return err }
+	for _, owned := range sessions {
+		resp, e := h.native(ctx, ip, http.MethodGet, "/api/experimental/session/"+url.PathEscape(owned.ID)+"/terminal", nil, root.ID, generation, password)
+		if e != nil { return e }
+		sample, e := io.ReadAll(resp.Body); resp.Body.Close()
+		if e != nil { return e }
+		if resp.StatusCode != http.StatusOK { return errors.New("native persistent terminal sample failed") }
+		if endpointHasActivity("/api/pty", sample) { busy = true }
 	}
-	w.Header().Set("content-type", "application/json")
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(body)
+	locationQuery := "location%5Bdirectory%5D=" + url.QueryEscape(root.Directory)
+	for _, endpoint := range []string{"/api/permission/request?" + locationQuery, "/api/shell?" + locationQuery, "/api/pty?" + locationQuery} {
+		resp, e := h.native(ctx, ip, http.MethodGet, endpoint, nil, root.ID, generation, password)
+		if e != nil { return e }
+		sample, e := io.ReadAll(resp.Body); resp.Body.Close()
+		if e != nil { return e }
+		if resp.StatusCode != http.StatusOK { return errors.New("native activity resource sample failed") }
+		if endpointHasActivity(endpoint, sample) { busy = true }
+	}
+	for _, op := range ops { if op.State == "queued" || op.State == "running" || op.State == "uncertain" { busy = true; break } }
+	return h.store.RecordActivity(ctx, root.ID, generation, version, busy)
 }
-func (h *Handler) front(w http.ResponseWriter, r *http.Request) {
-	req, e := http.NewRequestWithContext(r.Context(), r.Method, h.cfg.FrontURL+r.URL.RequestURI(), r.Body)
-	if e != nil {
-		http.Error(w, e.Error(), 400)
-		return
+func (h *Handler) rememberCreatedResource(ctx context.Context, rootID, generation, requestPath string, body []byte) error {
+	kind := ""
+	switch {
+	case strings.HasPrefix(requestPath, "/api/experimental/blob"):
+		kind = "blob"
+	case strings.HasPrefix(requestPath, "/api/experimental/persistent-pty/"):
+		kind = "persistent-pty"
+	case strings.HasPrefix(requestPath, "/api/pty"):
+		kind = "pty"
+	case strings.HasPrefix(requestPath, "/api/shell"):
+		kind = "shell"
 	}
+	if kind == "" { return nil }
+	var result struct { Data struct { ID string `json:"id"` } `json:"data"` }
+	if json.Unmarshal(body, &result) != nil || result.Data.ID == "" { return nil }
+	if kind == "blob" { generation = "" }
+	return h.store.RememberResource(ctx, kind, result.Data.ID, rootID, generation)
+}
+func endpointHasActivity(endpoint string, body []byte) bool {
+	var envelope struct { Data json.RawMessage `json:"data"` }
+	if json.Unmarshal(body, &envelope) != nil || len(envelope.Data) == 0 { return false }
+	if strings.HasPrefix(endpoint, "/api/permission/request") { var requests []json.RawMessage; return json.Unmarshal(envelope.Data, &requests) == nil && len(requests) > 0 }
+	var items []struct { Status string `json:"status"` }
+	if json.Unmarshal(envelope.Data, &items) != nil { return false }
+	for _, item := range items { if item.Status == "running" { return true } }
+	return false
+}
+
+func (h *Handler) createSession(w http.ResponseWriter, r *http.Request, directory string) {
+	var payload map[string]any
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&payload); err != nil { http.Error(w, "invalid session payload", 400); return }
+	location, _ := payload["location"].(map[string]any)
+	if d, ok := location["directory"].(string); ok { if directory != "" && directory != d { http.Error(w, "conflicting directory selectors", 400); return }; directory = d }
+	var root session.Root; var err error
+	if directory != "" { root, err = h.store.ResolveDirectory(r.Context(), directory) } else if parent, ok := payload["parentID"].(string); ok && parent != "" { root, err = h.store.ResolveSession(r.Context(), parent) } else { http.Error(w, "session creation requires a prepared worktree", 400); return }
+	if err != nil { http.Error(w, "unknown root location", 404); return }
+	if parent, ok := payload["parentID"].(string); ok && parent != "" { p, e := h.store.ResolveSession(r.Context(), parent); if e != nil || p.ID != root.ID { http.Error(w, "parent belongs to another root", 409); return } }
+	payload["location"] = map[string]any{"directory": root.Directory}
+	sessionID, ok := payload["id"].(string); if !ok || !strings.HasPrefix(sessionID, "ses") { http.Error(w, "session create requires a client-generated ID", 400); return }
+	parentID, _ := payload["parentID"].(string)
+	raw, _ := json.Marshal(payload)
+	opID, reservation, err := h.store.ReserveSessionCreate(r.Context(), root.ID, sessionID, parentID, raw)
+	if err != nil { http.Error(w, err.Error(), 409); return }
+	if reservation == "ready" { h.nativeSession(w, r, root, sessionID, http.MethodGet, "/api/session/"+url.PathEscape(sessionID), nil); return }
+	// The reserved create remains durable; reconciliation dispatches it even when this request goes away.
+	if _, err = h.waitOperation(r.Context(), opID); err != nil { http.Error(w, "session creation is pending worker readiness", http.StatusServiceUnavailable); return }
+	h.nativeSession(w, r, root, sessionID, http.MethodGet, "/api/session/"+url.PathEscape(sessionID), nil)
+}
+
+func (h *Handler) nativeSession(w http.ResponseWriter, r *http.Request, root session.Root, id, method, p string, payload any) {
+	current, err := h.store.Root(r.Context(), root.ID); if err != nil { http.Error(w, err.Error(), 503); return }
+	ip, _, _, generation, err := h.bridge.ResolveReadyWorker(r.Context(), current); if err != nil { http.Error(w, "owned worker unavailable", 503); return }
+	if current.Generation == "" || current.Generation != generation { http.Error(w, "worker generation is not durably adopted", http.StatusServiceUnavailable); return }
+	resp, err := h.native(r.Context(), ip, method, p, payload, current.ID, generation, worker.Secret(h.cfg.WorkerMaster, current.ID)); if err != nil { http.Error(w, err.Error(), 502); return }; defer resp.Body.Close(); copyResponse(w, resp)
+}
+
+func (h *Handler) waitOperation(ctx context.Context, id string) (session.Operation, error) {
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		op, err := h.store.GetOperation(ctx, id)
+		if err != nil { return session.Operation{}, err }
+		if op.State == "done" || op.State == "accepted" { return op, nil }
+		if op.State == "uncertain" { return op, errors.New("operation result is uncertain") }
+		select { case <-ctx.Done(): return op, ctx.Err(); case <-ticker.C: }
+	}
+}
+
+func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request, rootID string) {
+	rows, err := h.store.ListSessions(r.Context(), rootID); if err != nil { http.Error(w, err.Error(), 503); return }
+	data := make([]json.RawMessage, 0, len(rows))
+	for _, row := range rows { if info := sessionInfo(row.Projection); len(info) != 0 { data = append(data, info) } }
+	writeJSON(w, http.StatusOK, map[string]any{"data": data, "cursor": map[string]any{}})
+}
+
+func sessionInfo(projection json.RawMessage) json.RawMessage {
+	var envelope struct { Data json.RawMessage `json:"data"` }
+	if json.Unmarshal(projection, &envelope) == nil && len(envelope.Data) > 0 { return envelope.Data }
+	return projection
+}
+
+func (h *Handler) listActive(w http.ResponseWriter, r *http.Request) {
+	rows, err := h.store.ListSessions(r.Context(), "")
+	if err != nil { http.Error(w, err.Error(), http.StatusServiceUnavailable); return }
+	owned := make(map[string]bool, len(rows))
+	for _, row := range rows { owned[row.ID] = true }
+	roots, err := h.store.Roots(r.Context())
+	if err != nil { http.Error(w, err.Error(), http.StatusServiceUnavailable); return }
+	active := map[string]json.RawMessage{}
+	for _, root := range roots {
+		if root.Phase != "prepared" || root.State != "active" { continue }
+		ip, _, _, generation, err := h.bridge.ResolveReadyWorker(r.Context(), root)
+		if err != nil { http.Error(w, "owned worker unavailable", http.StatusServiceUnavailable); return }
+		if root.Generation == "" || root.Generation != generation { http.Error(w, "worker generation is not durably adopted", http.StatusServiceUnavailable); return }
+		resp, err := h.native(r.Context(), ip, http.MethodGet, "/api/session/active", nil, root.ID, generation, worker.Secret(h.cfg.WorkerMaster, root.ID))
+		if err != nil { http.Error(w, "owned worker unavailable", http.StatusBadGateway); return }
+		var data struct { Data map[string]json.RawMessage `json:"data"` }
+		decodeErr := json.NewDecoder(resp.Body).Decode(&data)
+		status := resp.StatusCode
+		resp.Body.Close()
+		if decodeErr != nil || status != http.StatusOK { http.Error(w, "native activity sample failed", http.StatusBadGateway); return }
+		for id, value := range data.Data { if owned[id] { active[id] = value } }
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": active})
+}
+func (h *Handler) worktrees(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet { http.Error(w, "worktree mutation requires a supported durable operation", http.StatusNotImplemented); return }
+	project := r.URL.Query().Get("projectID"); roots, err := h.store.Roots(r.Context()); if err != nil { http.Error(w, err.Error(), 503); return }
+	list := make([]map[string]string, 0); for _, root := range roots { if root.Project == project && root.Directory != "" { list = append(list, map[string]string{"directory": root.Directory}) } }; writeJSON(w, 200, list)
+}
+
+func (h *Handler) front(w http.ResponseWriter, r *http.Request, directory string, pairing bool) {
+	target := h.cfg.FrontURL + r.URL.RequestURI()
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body); if err != nil { http.Error(w, err.Error(), 400); return }
+	host, err := originHost(h.cfg.PilotURL); if err != nil { http.Error(w, err.Error(), 500); return }
+	req.Header = r.Header.Clone(); req.Host = host; req.Header.Set("X-Forwarded-Host", host); req.Header.Set("X-Forwarded-Proto", "https"); req.Header.Set("Authorization", basic("opencode", h.cfg.FrontPassword)); req.Header.Del("X-OpenCode-Directory")
+	if !pairing { req.Header.Del("Cookie") }
+	if directory != "" { q := req.URL.Query(); q.Set("location[directory]", directory); q.Del("directory"); req.URL.RawQuery = q.Encode() }
+	resp, err := h.client.Do(req); if err != nil { http.Error(w, err.Error(), 502); return }; defer resp.Body.Close(); copyResponse(w, resp)
+}
+func (h *Handler) proxy(w http.ResponseWriter, r *http.Request, ip, rootID, generation string) {
+	target := &url.URL{Scheme: "http", Host: net.JoinHostPort(ip, worker.Port)}
+	h.proxyTo(w, r, target, rootID, generation)
+}
+
+func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, target *url.URL, rootID, generation string) {
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(req *httputil.ProxyRequest) {
+			req.SetURL(target)
+			query := req.Out.URL.Query()
+			query.Del("auth_token")
+			req.Out.URL.RawQuery = query.Encode()
+			req.Out.Header.Del("Cookie")
+			req.Out.Header.Del("X-OpenCode-Directory")
+			req.Out.Header.Del("X-Forwarded-Authorization")
+			req.Out.Header.Set("Authorization", basic(worker.Username, worker.Secret(h.cfg.WorkerMaster, rootID)))
+			req.Out.Header.Set(worker.GenerationHeader, generation)
+			req.Out.Header.Set("X-OpenCode-Root", rootID)
+		},
+		FlushInterval: -1,
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) { http.Error(w, "owned worker unavailable", http.StatusBadGateway) },
+	}
+	proxy.ServeHTTP(w, r)
+}
+func (h *Handler) native(ctx context.Context, ip, method, p string, payload any, rootID, generation, password string) (*http.Response, error) {
+	var body []byte
+	if payload != nil {
+		switch value := payload.(type) {
+		case json.RawMessage:
+			body = value
+		case []byte:
+			body = value
+		default:
+			var err error
+			body, err = json.Marshal(value)
+			if err != nil { return nil, err }
+		}
+	}
+	return h.nativeRequest(ctx, ip, method, p, body, "application/json", rootID, generation, password)
+}
+
+func (h *Handler) nativeRequest(ctx context.Context, ip, method, p string, body []byte, contentType, rootID, generation, password string) (*http.Response, error) {
+	var reader io.Reader
+	if body != nil { reader = strings.NewReader(string(body)) }
+	req, err := http.NewRequestWithContext(ctx, method, "http://"+ip+":"+worker.Port+p, reader)
+	if err != nil { return nil, err }
+	req.SetBasicAuth(worker.Username, password)
+	req.Header.Set(worker.GenerationHeader, generation)
+	req.Header.Set("X-OpenCode-Root", rootID)
+	if contentType != "" { req.Header.Set("content-type", contentType) }
+	return h.client.Do(req)
+
+}
+func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 	host, err := originHost(h.cfg.PilotURL)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	req.Header = r.Header.Clone()
+	if err != nil { http.Error(w, err.Error(), 500); return }
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, h.cfg.FrontURL+r.URL.RequestURI(), nil)
+	if err != nil { http.Error(w, err.Error(), 400); return }
 	req.Host = host
+	req.Header.Set("Authorization", basic("opencode", h.cfg.FrontPassword))
 	req.Header.Set("X-Forwarded-Host", host)
 	req.Header.Set("X-Forwarded-Proto", "https")
-	req.Header.Set("Authorization", basic("opencode", h.cfg.FrontPassword))
-	resp, e := h.client.Do(req)
-	if e != nil {
-		http.Error(w, e.Error(), 502)
-		return
+	front, err := h.client.Do(req)
+	if err != nil { http.Error(w, err.Error(), 502); return }
+	defer front.Body.Close()
+	for key, values := range front.Header { for _, value := range values { w.Header().Add(key, value) } }
+	w.WriteHeader(front.StatusCode)
+	if front.StatusCode != http.StatusOK { _, _ = io.Copy(w, front.Body); return }
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil { flusher.Flush() }
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	var mu sync.Mutex
+	write := func(data []byte) { mu.Lock(); defer mu.Unlock(); _, _ = w.Write(data); if flusher != nil { flusher.Flush() } }
+	go func() { _, _ = io.Copy(eventWriter{write:write}, front.Body); cancel() }()
+	type attached struct { generation string; cancel context.CancelFunc }
+	seen := map[string]attached{}
+	for {
+		roots, e := h.store.Roots(ctx)
+		current := map[string]bool{}
+		if e == nil {
+			for _, root := range roots {
+				if root.Phase != "prepared" || root.State != "active" { continue }
+				current[root.ID] = true
+				ip, _, _, generation, e := h.bridge.ResolveReadyWorker(ctx, root)
+				if e != nil { continue }
+				if root.Generation == "" || root.Generation != generation { continue }
+				if old, ok := seen[root.ID]; ok && old.generation == generation { continue } else if ok { old.cancel() }
+				child, stop := context.WithCancel(ctx)
+				seen[root.ID] = attached{generation:generation, cancel:stop}
+				go h.workerEvents(child, r, root, ip, generation, write)
+			}
+		}
+		for rootID, old := range seen { if !current[rootID] { old.cancel(); delete(seen, rootID) } }
+		select { case <-ctx.Done(): for _, old := range seen { old.cancel() }; return; case <-time.After(time.Second): }
 	}
+}
+
+type eventWriter struct { write func([]byte) }
+func (w eventWriter) Write(data []byte) (int, error) { w.write(data); return len(data), nil }
+
+func (h *Handler) workerEvents(ctx context.Context, browser *http.Request, root session.Root, ip, generation string, write func([]byte)) {
+	q := browser.URL.Query()
+	q.Del("auth_token")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+ip+":"+worker.Port+"/api/event?"+q.Encode(), nil)
+	if err != nil { return }
+	req.SetBasicAuth(worker.Username, worker.Secret(h.cfg.WorkerMaster, root.ID))
+	req.Header.Set(worker.GenerationHeader, generation)
+	resp, err := h.client.Do(req)
+	if err != nil { return }
 	defer resp.Body.Close()
-	copyResponse(w, resp)
-}
-func (h *Handler) proxy(w http.ResponseWriter, r *http.Request, ip, password, operationID string) {
-	target := *r.URL
-	query := target.Query()
-	query.Del("auth_token")
-	target.RawQuery = query.Encode()
-	u := "http://" + ip + ":4096" + target.RequestURI()
-	req, e := http.NewRequestWithContext(r.Context(), r.Method, u, r.Body)
-	if e != nil {
-		if operationID != "" {
-			_ = h.store.CompleteDirect(context.Background(), operationID, 0, true)
+	if resp.StatusCode != http.StatusOK { return }
+	reader := bufio.NewReader(resp.Body)
+	var frame strings.Builder
+	for {
+		line, err := reader.ReadString('\n')
+		frame.WriteString(line)
+		if line == "\n" {
+			if data := federateEvent(frame.String(), root.Directory); len(data) > 0 { write(data) }
+			frame.Reset()
 		}
-		http.Error(w, e.Error(), 400)
-		return
+		if err != nil { return }
 	}
-	req.Header = r.Header.Clone()
-	req.Header.Del("Host")
-	req.Header.Del("Cookie")
-	req.Header.Del("X-OpenCode-Directory")
-	req.Header.Del("X-Forwarded-Authorization")
-	req.Header.Set("Authorization", basic("opencode", password))
-	resp, e := h.client.Do(req)
-	if e != nil {
-		if operationID != "" {
-			_ = h.store.CompleteDirect(context.Background(), operationID, 0, true)
-		}
-		http.Error(w, e.Error(), 502)
-		return
-	}
-	defer resp.Body.Close()
-	copyResponse(w, resp)
-	if operationID != "" {
-		_ = h.store.CompleteDirect(context.Background(), operationID, resp.StatusCode, false)
-	}
-}
-func copyResponse(w http.ResponseWriter, r *http.Response) {
-	for k, v := range r.Header {
-		for _, x := range v {
-			w.Header().Add(k, x)
-		}
-	}
-	w.WriteHeader(r.StatusCode)
-	_, _ = io.Copy(flushWriter{ResponseWriter: w}, r.Body)
 }
 
-type flushWriter struct {
-	http.ResponseWriter
+func federateEvent(frame, directory string) []byte {
+	var dataLine string
+	for _, line := range strings.Split(frame, "\n") { if strings.HasPrefix(line, "data:") { dataLine = strings.TrimSpace(strings.TrimPrefix(line, "data:")); break } }
+	if dataLine == "" { return nil }
+	var event map[string]any
+	if json.Unmarshal([]byte(dataLine), &event) != nil { return nil }
+	if event["type"] == "server.connected" { return nil }
+	if _, ok := event["location"]; !ok && directory != "" { event["location"] = map[string]string{"directory":directory} }
+	raw, err := json.Marshal(event)
+	if err != nil { return nil }
+	return append(append([]byte("data: "), raw...), '\n', '\n')
 }
 
-func (w flushWriter) Write(p []byte) (int, error) {
-	n, err := w.ResponseWriter.Write(p)
-	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
-		flusher.Flush()
-	}
-	return n, err
-}
-func generationMatches(expected, actual string) bool {
-	return expected == "" || expected == actual
-}
-
-func (h *Handler) native(ctx context.Context, ip, method, p string, payload any, password string) (*http.Response, error) {
-	var body io.Reader
-	if payload != nil {
-		raw, _ := json.Marshal(payload)
-		body = strings.NewReader(string(raw))
-	}
-	req, e := http.NewRequestWithContext(ctx, method, "http://"+ip+":4096"+p, body)
-	if e != nil {
-		return nil, e
-	}
-	req.SetBasicAuth("opencode", password)
-	if payload != nil {
-		req.Header.Set("content-type", "application/json")
-	}
-	return h.client.Do(req)
-}
-func (h *Handler) password(root string) string {
-	mac := hmac.New(sha256.New, []byte(h.cfg.WorkerMaster))
-	_, _ = mac.Write([]byte(root))
-	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-}
-func resourcePath(p string) bool {
-	return strings.HasPrefix(p, "/api/experimental/fs/") || strings.HasPrefix(p, "/api/experimental/vcs/") || strings.HasPrefix(p, "/api/fs/") || strings.HasPrefix(p, "/api/vcs/")
-}
-func directoryOf(r *http.Request) (string, error) {
-	var values []string
-	for _, key := range []string{"location[directory]", "directory"} {
-		values = append(values, r.URL.Query()[key]...)
-	}
-	for _, v := range r.Header.Values("X-OpenCode-Directory") {
-		d, e := url.QueryUnescape(v)
-		if e != nil {
-			return "", errors.New("malformed directory selector")
-		}
-		values = append(values, d)
-	}
-	for _, v := range values {
-		if !path.IsAbs(v) || strings.ContainsRune(v, 0) {
-			return "", errors.New("directory selector must be an absolute path")
+func (h *Handler) authorized(r *http.Request) bool {
+	if token := r.URL.Query().Get("auth_token"); token != "" {
+		if raw, err := base64.StdEncoding.DecodeString(token); err == nil {
+			if user, password, ok := strings.Cut(string(raw), ":"); ok && user == "opencode" && h.authorizedSecret(password) { return true }
 		}
 	}
-	if len(values) == 0 {
-		return "", nil
-	}
-	first := path.Clean(values[0])
-	for _, v := range values[1:] {
-		if path.Clean(v) != first {
-			return "", errors.New("conflicting directory selectors")
-		}
-	}
-	return first, nil
-}
-
-func authenticated(r *http.Request, password string) bool {
-	if user, supplied, ok := r.BasicAuth(); ok && user == "opencode" && hmac.Equal([]byte(supplied), []byte(password)) {
-		return true
+	if user, supplied, ok := r.BasicAuth(); ok && user == "opencode" && h.authorizedSecret(supplied) { return true }
+	origin := r.Header.Get("Origin")
+	if origin != "" {
+		originURL, err := url.Parse(origin)
+		if err != nil || originURL.Host != r.Host { return false }
 	}
 	cookieName := "opencode_session"
-	if parsed, err := url.Parse("http://" + r.Host); err == nil && parsed.Port() != "" {
-		cookieName += "_" + parsed.Port()
-	}
+	if parsed, err := url.Parse("http://"+r.Host); err == nil && parsed.Port() != "" { cookieName += "_"+parsed.Port() }
 	cookie, err := r.Cookie(cookieName)
-	if err != nil {
-		return false
-	}
-	parts := strings.Split(cookie.Value, ".")
-	if len(parts) != 2 {
-		return false
-	}
-	expires, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil || expires <= time.Now().Unix() {
-		return false
-	}
-	key := hmac.New(sha256.New, []byte(password))
-	_, _ = key.Write([]byte("opencode-session-v1"))
-	signature := hmac.New(sha256.New, key.Sum(nil))
-	_, _ = signature.Write([]byte(parts[0]))
-	expected, err := base64.RawURLEncoding.DecodeString(parts[1])
-	return err == nil && hmac.Equal(signature.Sum(nil), expected)
+	if err != nil { return false }
+	return h.validSession(cookie.Value)
 }
+
+func (h *Handler) authorizedSecret(secret string) bool {
+	return hmac.Equal([]byte(secret), []byte(h.cfg.FrontPassword)) || h.validSession(secret)
+}
+func (h *Handler) validSession(token string) bool {
+	parts := strings.Split(token, ".")
+	if len(parts) != 2 { return false }
+	expires, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || expires <= time.Now().Unix() { return false }
+	key := hmac.New(sha256.New, []byte(h.cfg.FrontPassword))
+	_, _ = key.Write([]byte("opencode-session-v1"))
+	mac := hmac.New(sha256.New, key.Sum(nil))
+	_, _ = mac.Write([]byte(parts[0]))
+	expected, err := base64.RawURLEncoding.DecodeString(parts[1])
+	return err == nil && hmac.Equal(mac.Sum(nil), expected)
+}
+func unauthorized(w http.ResponseWriter, r *http.Request) { w.Header().Set("Content-Type", "application/json"); if r.Header.Get("Sec-Fetch-Mode") == "" || r.Header.Get("Sec-Fetch-Mode") == "navigate" { w.Header().Set("WWW-Authenticate", `Basic realm="Secure Area"`) }; w.WriteHeader(401); _, _ = io.WriteString(w, `{"_tag":"UnauthorizedError","message":"Authentication required"}`) }
+func isPairingRedemption(r *http.Request) bool { return r.Method == http.MethodGet && regexp.MustCompile(`^/auth/connect/[^/]+$`).MatchString(r.URL.Path) }
+func validRoutePath(u *url.URL) bool { _, err := url.ParseQuery(u.RawQuery); return err == nil && !strings.Contains(u.Path, "\\") }
+func hasPTYTicket(r *http.Request) bool { return r.Method == http.MethodGet && (strings.HasPrefix(r.URL.Path, "/api/pty/") || strings.HasPrefix(r.URL.Path, "/api/experimental/persistent-pty/")) && r.URL.Query().Get("ticket") != "" }
+func resourcePath(p string) bool { return strings.HasPrefix(p, "/api/experimental/fs/") || strings.HasPrefix(p, "/api/experimental/vcs/") || strings.HasPrefix(p, "/api/fs/") || strings.HasPrefix(p, "/api/vcs/") }
+func isWorkerOnlyRoute(p string) bool { return strings.HasPrefix(p, "/api/pty/") || strings.HasPrefix(p, "/api/experimental/persistent-pty/") || strings.HasPrefix(p, "/api/shell") || strings.HasPrefix(p, "/api/permission/request") || strings.HasPrefix(p, "/api/experimental/blob") }
+func resourceKind(s string) string { if s == "blob" { return "blob" }; if s == "persistent-pty" { return "persistent-pty" }; if s == "shell" { return "shell" }; return "pty" }
+func isReadOnlyMethod(method string) bool { return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions }
+func (h *Handler) seedDirectory() string { if len(h.sources) != 1 { return "" }; for directory := range h.sources { return directory }; return "" }
+func withLocation(r *http.Request, directory string) *http.Request { if directory == "" { return r }; clone := r.Clone(r.Context()); clone.URL = new(url.URL); *clone.URL = *r.URL; q := clone.URL.Query(); q.Del("directory"); q.Set("location[directory]", directory); clone.URL.RawQuery = q.Encode(); return clone }
+func writeJSON(w http.ResponseWriter, status int, value any) { w.Header().Set("Content-Type", "application/json"); w.WriteHeader(status); _ = json.NewEncoder(w).Encode(value) }
+func copyResponse(w http.ResponseWriter, resp *http.Response) { for key, values := range resp.Header { for _, value := range values { w.Header().Add(key, value) } }; w.WriteHeader(resp.StatusCode); _, _ = io.Copy(flushWriter{ResponseWriter:w}, resp.Body) }
+type flushWriter struct { http.ResponseWriter }
+func (w flushWriter) Write(p []byte) (int,error) { n,e:=w.ResponseWriter.Write(p); if f,ok:=w.ResponseWriter.(http.Flusher); ok { f.Flush() }; return n,e }
+func generationMatches(expected, actual string) bool { return expected == "" || expected == actual }
+func directoryOf(r *http.Request) (string,error) { values:=make([]string,0,3); query,err:=url.ParseQuery(r.URL.RawQuery); if err!=nil{return "",errors.New("malformed request query")}; for _,key:=range []string{"location[directory]","directory"}{values=append(values,query[key]...)}; for _,v:=range r.Header.Values("X-OpenCode-Directory"){d,e:=url.QueryUnescape(v);if e!=nil{return "",errors.New("malformed directory selector")};values=append(values,d)}; for _,v:=range values{if !path.IsAbs(v)||strings.ContainsRune(v,0){return "",errors.New("directory selector must be an absolute path")}}; if len(values)==0{return "",nil}; first:=path.Clean(values[0]);for _,v:=range values[1:]{if path.Clean(v)!=first{return "",errors.New("conflicting directory selectors")}};return first,nil }
