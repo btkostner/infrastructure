@@ -26,7 +26,7 @@ func testStore(t *testing.T) *Store {
 	}
 	t.Cleanup(db.Close)
 	s := New(db)
-	if err = s.Migrate(ctx, `DROP TABLE IF EXISTS notification_registry CASCADE; DROP TABLE IF EXISTS resources,leases,operations,root_heads,sessions,roots CASCADE`); err != nil {
+	if err = s.Migrate(ctx, `DROP TABLE IF EXISTS notification_registry,session_schema_migrations CASCADE; DROP TABLE IF EXISTS resources,leases,operations,root_heads,sessions,roots CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.Migrate(ctx, migrations.Initial); err != nil {

@@ -16,6 +16,7 @@ import (
 
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/gateway"
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/platform"
+	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/projectcatalog"
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/session"
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/worker"
 	"github.com/btkostner/infrastructure/images/opencode-sessions/migrations"
@@ -28,13 +29,14 @@ import (
 
 type config struct {
 	database, frontURL, frontPassword, workerMaster, pilotURL, projects, namespace, pool string
+	projectCatalogURL                                                                    string
 	idleGrace                                                                            time.Duration
 }
 
 func loadConfig() (config, error) {
 	get := func(k string) string { return strings.TrimSpace(os.Getenv(k)) }
-	c := config{database: get("DATABASE_URL"), frontURL: get("OPENCODE_FRONT_URL"), frontPassword: get("OPENCODE_FRONT_PASSWORD"), workerMaster: get("OPENCODE_WORKER_PASSWORD"), pilotURL: get("OPENCODE_PILOT_URL"), projects: get("OPENCODE_PROJECTS_JSON"), namespace: get("OPENCODE_WORKER_NAMESPACE"), pool: get("OPENCODE_SANDBOX_TEMPLATE")}
-	for key, value := range map[string]string{"DATABASE_URL": c.database, "OPENCODE_FRONT_URL": c.frontURL, "OPENCODE_FRONT_PASSWORD": c.frontPassword, "OPENCODE_WORKER_PASSWORD": c.workerMaster, "OPENCODE_PILOT_URL": c.pilotURL, "OPENCODE_PROJECTS_JSON": c.projects, "OPENCODE_WORKER_NAMESPACE": c.namespace, "OPENCODE_SANDBOX_TEMPLATE": c.pool} {
+	c := config{database: get("DATABASE_URL"), frontURL: get("OPENCODE_FRONT_URL"), frontPassword: get("OPENCODE_FRONT_PASSWORD"), workerMaster: get("OPENCODE_WORKER_PASSWORD"), pilotURL: get("OPENCODE_PILOT_URL"), projects: get("OPENCODE_PROJECTS_JSON"), namespace: get("OPENCODE_WORKER_NAMESPACE"), pool: get("OPENCODE_SANDBOX_TEMPLATE"), projectCatalogURL: get("OPENCODE_PROJECT_CATALOG_URL")}
+	for key, value := range map[string]string{"DATABASE_URL": c.database, "OPENCODE_FRONT_URL": c.frontURL, "OPENCODE_FRONT_PASSWORD": c.frontPassword, "OPENCODE_WORKER_PASSWORD": c.workerMaster, "OPENCODE_PILOT_URL": c.pilotURL, "OPENCODE_PROJECTS_JSON": c.projects, "OPENCODE_WORKER_NAMESPACE": c.namespace, "OPENCODE_SANDBOX_TEMPLATE": c.pool, "OPENCODE_PROJECT_CATALOG_URL": c.projectCatalogURL} {
 		if value == "" {
 			return c, errors.New(key + " is required")
 		}
@@ -59,20 +61,43 @@ func loadConfig() (config, error) {
 	return c, nil
 }
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "worker" {
-		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-		defer stop()
-		if e := worker.New().Run(ctx); e != nil && !errors.Is(e, http.ErrServerClosed) {
-			log.Fatal(e)
-		}
-		return
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if e := run(ctx); e != nil {
+	runMode := run
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "worker":
+			runMode = worker.New().Run
+		case "project-catalog":
+			runMode = runProjectCatalog
+		default:
+			log.Fatal("unknown OpenCode service mode")
+		}
+	}
+	if e := runMode(ctx); e != nil && !errors.Is(e, http.ErrServerClosed) {
 		log.Fatal(e)
 	}
 }
+
+func runProjectCatalog(ctx context.Context) error {
+	var projects map[string]string
+	if err := json.Unmarshal([]byte(os.Getenv("OPENCODE_PROJECTS_JSON")), &projects); err != nil {
+		return err
+	}
+	sources := make([]string, 0, len(projects))
+	for _, source := range projects {
+		sources = append(sources, source)
+	}
+	handler, err := projectcatalog.New(projectcatalog.Config{Password: os.Getenv("OPENCODE_FRONT_PASSWORD"), Sources: sources})
+	if err != nil {
+		return err
+	}
+	server := &http.Server{Addr: ":4098", Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: time.Minute}
+	stop := context.AfterFunc(ctx, func() { _ = server.Close() })
+	defer stop()
+	return server.ListenAndServe()
+}
+
 func run(ctx context.Context) error {
 	c, e := loadConfig()
 	if e != nil {
@@ -98,7 +123,7 @@ func run(ctx context.Context) error {
 		return e
 	}
 	bridge := platform.NewBridge(kube, store, c.namespace, c.pool, c.workerMaster, c.idleGrace)
-	handler := gateway.New(store, bridge, gateway.Config{FrontURL: c.frontURL, FrontPassword: c.frontPassword, WorkerMaster: c.workerMaster, Projects: c.projects, PilotURL: c.pilotURL})
+	handler := gateway.New(store, bridge, gateway.Config{FrontURL: c.frontURL, FrontPassword: c.frontPassword, WorkerMaster: c.workerMaster, Projects: c.projects, PilotURL: c.pilotURL, ProjectCatalogURL: c.projectCatalogURL})
 	registry, e := notifications.OpenPostgresRegistry(db)
 	if e != nil { return e }
 	sender := &notifications.Sender{Registry: registry, Relay: &notifications.Relay{Origins: map[string]struct{}{"https://opencode-notify-relay.anomalyco.workers.dev": {}}}}

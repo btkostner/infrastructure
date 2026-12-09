@@ -12,6 +12,8 @@ import (
 // CatalogPublication is a durable desired state for one worker-owned native session.
 type CatalogPublication struct {
 	SessionID, Token, ParentID, ParentOwnershipToken string
+	// RootID and Source come from the owning root, not from the native projection.
+	RootID, Source string
 	Projection json.RawMessage
 	Deleted, Published bool
 }
@@ -56,9 +58,9 @@ func (s *Store) publishCatalogRow(ctx context.Context, id string, publish func(c
 	var token, parentToken *string
 	var state, rootState string
 	var deletePending, due bool
-	err = tx.QueryRow(ctx, `SELECT s.id,s.catalog_token::text,COALESCE(s.parent_id,''),s.projection,s.state,s.delete_pending,s.catalog_published,r.state,parent.catalog_token::text,COALESCE(s.catalog_due<=clock_timestamp(),false)
+	err = tx.QueryRow(ctx, `SELECT s.id,r.id,r.source,s.catalog_token::text,COALESCE(s.parent_id,''),s.projection,s.state,s.delete_pending,s.catalog_published,r.state,parent.catalog_token::text,COALESCE(s.catalog_due<=clock_timestamp(),false)
 		FROM sessions s JOIN roots r ON r.id=s.root_id LEFT JOIN sessions parent ON parent.id=s.parent_id
-		WHERE s.id=$1 FOR UPDATE OF s`, id).Scan(&p.SessionID,&token,&p.ParentID,&p.Projection,&state,&deletePending,&p.Published,&rootState,&parentToken,&due)
+		WHERE s.id=$1 FOR UPDATE OF s`, id).Scan(&p.SessionID,&p.RootID,&p.Source,&token,&p.ParentID,&p.Projection,&state,&deletePending,&p.Published,&rootState,&parentToken,&due)
 	if errors.Is(err, pgx.ErrNoRows) { return false, nil }
 	if err != nil { return false, err }
 	if publish == nil { return false, errors.New("catalog publication callback is required") }

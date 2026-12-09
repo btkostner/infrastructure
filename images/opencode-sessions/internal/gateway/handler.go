@@ -26,7 +26,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-type Config struct{ FrontURL, FrontPassword, WorkerMaster, Projects, PilotURL string }
+type Config struct{ FrontURL, ProjectCatalogURL, FrontPassword, WorkerMaster, Projects, PilotURL string }
 type Handler struct {
 	store         *session.Store
 	bridge        *platform.Bridge

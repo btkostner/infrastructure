@@ -5,6 +5,7 @@ import (
 	"strings"
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,6 +28,102 @@ func TestCatalogMigrationBackfillsStoredProjection(t *testing.T) {
 	var published bool
 	if err=s.db.QueryRow(ctx,`SELECT catalog_token::text,catalog_due,catalog_published FROM sessions WHERE id='catalog-backfill-session'`).Scan(&token,&due,&published);err!=nil {t.Fatal(err)}
 	if token==""||due==nil||published {t.Fatalf("backfilled publication token=%q due=%v published=%v",token,due,published)}
+}
+
+func TestCatalogProjectsMigrationRestagesPublishedWorktreesOnce(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	const parkedID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const expiringID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const source = "https://example.invalid/approved.git"
+	if _, err := s.db.Exec(ctx, `DROP TABLE session_schema_migrations`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(ctx, `INSERT INTO roots(id,source,project,state,phase)
+		VALUES ($1,$3,'project','parked','prepared'),($2,$3,'project','expiring','prepared')`, parkedID, expiringID, source); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(ctx, `INSERT INTO sessions(id,root_id,state,projection,delete_pending)
+		SELECT id, root_id, state, CASE WHEN id <> 'ses_no_snapshot' THEN jsonb_build_object(
+			'data',jsonb_build_object('id',id,'source','unapproved',
+				'location',jsonb_build_object('directory',CASE WHEN id='ses_other_directory' THEN '/workspace'
+					ELSE '/data/worktrees/' || root_id || '/' || root_id END))) END, id='ses_delete_pending'
+		FROM (VALUES
+			('ses_z_parent',$1::text,'ready'),
+			('ses_a_child',$1,'ready'),
+			('ses_pending',$1,'ready'),
+			('ses_deleted',$1,'deleted'),
+			('ses_delete_pending',$1,'ready'),
+			('ses_other_directory',$1,'ready'),
+			('ses_no_snapshot',$1,'ready'),
+			('ses_unowned',$1,'ready'),
+			('ses_unpublished',$1,'ready'),
+			('ses_expiring',$2,'ready')
+		) AS fixture(id,root_id,state)`, parkedID, expiringID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(ctx, `UPDATE sessions SET parent_id='ses_z_parent' WHERE id='ses_a_child';
+		UPDATE sessions SET
+			catalog_published=id<>'ses_unpublished',
+			catalog_token=CASE WHEN id<>'ses_unowned' THEN COALESCE(catalog_token,gen_random_uuid()) END,
+			catalog_recheck=id='ses_deleted',
+			catalog_due=CASE id WHEN 'ses_pending' THEN statement_timestamp()+interval '1 hour'
+				WHEN 'ses_deleted' THEN statement_timestamp()-interval '1 minute' END,
+			catalog_failures=CASE WHEN id IN ('ses_pending','ses_deleted') THEN 2 ELSE 0 END`); err != nil {
+		t.Fatal(err)
+	}
+	untouched := func() string {
+		t.Helper()
+		var rows string
+		if err := s.db.QueryRow(ctx, `SELECT jsonb_object_agg(id,to_jsonb(s))::text FROM sessions s
+			WHERE id NOT IN ('ses_z_parent','ses_a_child')`).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	before := untouched()
+	if err := s.Migrate(ctx, migrations.Initial); err != nil {
+		t.Fatal(err)
+	}
+	if after := untouched(); after != before {
+		t.Fatalf("migration altered excluded catalog rows:\nbefore %s\nafter  %s", before, after)
+	}
+
+	var order []string
+	publish := func(_ context.Context, p CatalogPublication) error {
+		order = append(order, p.SessionID)
+		if p.RootID != parkedID || p.Source != source || !p.Published {
+			t.Errorf("unexpected catalog ownership: %+v", p)
+		}
+		if p.SessionID == "ses_deleted" && (!p.Deleted || len(p.Projection) != 0) {
+			t.Errorf("tombstone became a live publication: %+v", p)
+		}
+		return nil
+	}
+	if err := s.PublishPendingCatalog(ctx, 10, publish); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"ses_deleted", "ses_z_parent", "ses_a_child"}; !slices.Equal(order, want) {
+		t.Fatalf("catalog publication order = %v, want %v", order, want)
+	}
+	root, err := s.Root(ctx, parkedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy, err := s.Demand(ctx, parkedID)
+	if err != nil || root.State != "parked" || busy {
+		t.Fatalf("catalog publication changed worker demand: state=%q busy=%v err=%v", root.State, busy, err)
+	}
+	if err := s.Migrate(ctx, migrations.Initial); err != nil {
+		t.Fatal(err)
+	}
+	order = nil
+	if err := s.PublishPendingCatalog(ctx, 10, publish); err != nil {
+		t.Fatal(err)
+	}
+	if len(order) != 0 {
+		t.Fatalf("schema reapplication restaged acknowledged catalog rows: %v", order)
+	}
 }
 
 func TestCatalogPublicationSerializesConcurrentCallbacks(t *testing.T) {
@@ -77,7 +174,7 @@ func TestCatalogRepublishesUpdatedProjectionOnce(t *testing.T) {
 	initial:=[]byte(`{"data":{"id":"catalog-refresh-session","title":"before"}}`)
 	if _,err=s.db.Exec(ctx,`INSERT INTO sessions(id,root_id,state,projection) VALUES($1,$2,'ready',$3)`,id,root.ID,initial);err!=nil {t.Fatal(err)}
 	var seen []string
-	callback:=func(_ context.Context,p CatalogPublication)error{seen=append(seen,string(p.Projection));return nil}
+	callback:=func(_ context.Context,p CatalogPublication)error{seen=append(seen,string(p.Projection));if p.RootID!=root.ID||p.Source!="source"{t.Errorf("catalog root provenance=%+v",p)};return nil}
 	if err=s.PublishPendingCatalog(ctx,1,callback);err!=nil {t.Fatal(err)}
 	if len(seen)!=1||!strings.Contains(seen[0],`"title": "before"`) {t.Fatalf("initial publication=%q",seen)}
 	updated:=[]byte(`{"data":{"id":"catalog-refresh-session","title":"after"}}`)
@@ -143,7 +240,7 @@ func TestCatalogDeleteRetiresWorkerDescendantsAndKeepsTombstones(t *testing.T) {
 	if err=s.db.QueryRow(ctx,`SELECT count(*) FROM sessions WHERE id IN ('catalog-parent','catalog-child') AND state='deleted' AND catalog_token IS NOT NULL AND catalog_recheck AND catalog_due IS NOT NULL`).Scan(&count);err!=nil {t.Fatal(err)}
 	if count!=2 {t.Fatalf("worker tombstones staged=%d",count)}
 	var order []string
-	if err=s.PublishPendingCatalog(ctx,2,func(_ context.Context,p CatalogPublication)error{order=append(order,p.SessionID);if !p.Deleted||len(p.Projection)!=0 {t.Errorf("unexpected tombstone publication: %+v",p)};return nil});err!=nil {t.Fatal(err)}
+	if err=s.PublishPendingCatalog(ctx,2,func(_ context.Context,p CatalogPublication)error{order=append(order,p.SessionID);if p.RootID!=root.ID||p.Source!="source"{t.Errorf("tombstone root provenance=%+v",p)};if !p.Deleted||len(p.Projection)!=0 {t.Errorf("unexpected tombstone publication: %+v",p)};return nil});err!=nil {t.Fatal(err)}
 	if len(order)!=2 {t.Fatalf("published tombstones=%v",order)}
 	if order[0]!="catalog-child" {t.Fatalf("tombstones not child-first: %v",order)}
 }

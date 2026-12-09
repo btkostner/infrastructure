@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/projectcatalog"
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/session"
 	"github.com/btkostner/infrastructure/images/opencode-sessions/migrations"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -111,16 +112,76 @@ func TestUnmappedSessionDetailUsesNativePrimary(t *testing.T) {
 	}
 }
 
+const (
+	catalogRootID    = "0123456789abcdef0123456789abcdef"
+	catalogDirectory = "/data/worktrees/" + catalogRootID + "/" + catalogRootID
+	catalogSource    = "https://example.invalid/source.git"
+	catalogProjectID = "worker-project-id"
+)
+
+func testCatalogPublication(id string) session.CatalogPublication {
+	return session.CatalogPublication{
+		SessionID: id, Token: "owned-token", RootID: catalogRootID, Source: catalogSource,
+		Projection: json.RawMessage(`{"data":{"id":"` + id + `","projectID":"` + catalogProjectID + `","location":{"directory":"` + catalogDirectory + `"}}}`),
+	}
+}
+
+func newTestCatalogHandler(t *testing.T, fixture *primaryCatalogFixture) *Handler {
+	t.Helper()
+	primary := httptest.NewServer(http.HandlerFunc(fixture.serve))
+	t.Cleanup(primary.Close)
+	return New(nil, nil, Config{FrontURL: primary.URL, ProjectCatalogURL: primary.URL, FrontPassword: "secret", PilotURL: "https://pilot.example"})
+}
+
 type primaryCatalogFixture struct {
 	sessions                                 map[string]catalogSession
-	posts, deletes                           int
+	posts, patches, deletes                  int
 	failPost, rejectPost, loseDeleteResponse bool
 	children                                 []json.RawMessage
+	ensures, locations                       int
+	helperStatus                             int
+	locationDirectory, locationProjectID     string
+	onLocation                               func()
 }
 
 func (f *primaryCatalogFixture) serve(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == projectcatalog.Path {
+		var input projectcatalog.EnsureRequest
+		if r.Method != http.MethodPost || r.Header.Get("Authorization") != basic(projectcatalog.Username, "secret") ||
+			r.Header.Get("Content-Type") != "application/json" || json.NewDecoder(r.Body).Decode(&input) != nil ||
+			input != (projectcatalog.EnsureRequest{RootID: catalogRootID, Directory: catalogDirectory, Source: catalogSource}) {
+			http.Error(w, "incorrect project metadata request", http.StatusBadRequest)
+			return
+		}
+		f.ensures++
+		status := f.helperStatus
+		if status == 0 {
+			status = http.StatusNoContent
+		}
+		w.WriteHeader(status)
+		return
+	}
 	if r.Header.Get("Authorization") != basic("opencode", "secret") {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/api/location" {
+		f.locations++
+		if f.ensures == 0 || r.URL.Query().Get("location[directory]") != catalogDirectory || r.URL.Query().Has("directory") {
+			http.Error(w, "incorrect native project location request", http.StatusBadRequest)
+			return
+		}
+		directory, id := f.locationDirectory, f.locationProjectID
+		if directory == "" {
+			directory = catalogDirectory
+		}
+		if id == "" {
+			id = catalogProjectID
+		}
+		if f.onLocation != nil {
+			f.onLocation()
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"directory": directory, "project": map[string]string{"id": id}})
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/api/session" {
@@ -139,6 +200,10 @@ func (f *primaryCatalogFixture) serve(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": value})
 	case http.MethodPost:
 		f.posts++
+		if f.locations == 0 {
+			http.Error(w, "project not resolved before native registration", http.StatusConflict)
+			return
+		}
 		var input struct {
 			ID       string  `json:"id"`
 			ParentID string  `json:"parentID"`
@@ -156,7 +221,7 @@ func (f *primaryCatalogFixture) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "primary unavailable", http.StatusBadGateway)
 			return
 		}
-		value := catalogSession{ID: input.ID, ParentID: input.ParentID, Title: input.Title, Location: input.Location, Metadata: input.Metadata}
+		value := catalogSession{ID: input.ID, ProjectID: catalogProjectID, ParentID: input.ParentID, Title: input.Title, Location: input.Location, Metadata: input.Metadata}
 		f.sessions[input.ID] = value
 		if f.failPost {
 			http.Error(w, "lost response", http.StatusBadGateway)
@@ -164,6 +229,7 @@ func (f *primaryCatalogFixture) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": value})
 	case http.MethodPatch:
+		f.patches++
 		var patch struct {
 			Title    *string                    `json:"title"`
 			Archived *bool                      `json:"archived"`
@@ -208,18 +274,17 @@ func (f *primaryCatalogFixture) serve(w http.ResponseWriter, r *http.Request) {
 
 func TestPrimaryCatalogReconcilesLostCreateResponseByOwnershipToken(t *testing.T) {
 	fixture := &primaryCatalogFixture{sessions: map[string]catalogSession{}, failPost: true}
-	primary := httptest.NewServer(http.HandlerFunc(fixture.serve))
-	defer primary.Close()
-	h := New(nil, nil, Config{FrontURL: primary.URL, FrontPassword: "secret", PilotURL: "https://pilot.example"})
+	h := newTestCatalogHandler(t, fixture)
 	title := "worker title"
 	const token = "durable-random-ownership-token"
-	projection := json.RawMessage(`{"data":{"id":"ses_owned","title":"worker title","parentID":"","location":{"directory":"/data/worktrees/root/root"},"metadata":{"client":"kept"},"time":{"archived":null}}}`)
-	publication := session.CatalogPublication{SessionID: "ses_owned", Token: token, Projection: projection}
+	publication := testCatalogPublication("ses_owned")
+	publication.Token = token
+	publication.Projection = json.RawMessage(`{"data":{"id":"ses_owned","projectID":"` + catalogProjectID + `","title":"worker title","parentID":"","location":{"directory":"` + catalogDirectory + `"},"metadata":{"client":"kept"},"time":{"archived":null}}}`)
 	if err := h.applyPrimaryCatalog(context.Background(), publication); err != nil {
 		t.Fatal(err)
 	}
 	stored := fixture.sessions["ses_owned"]
-	if fixture.posts != 1 || stored.ID != publication.SessionID || stored.Location.Directory != "/data/worktrees/root/root" || stored.Title == nil || *stored.Title != title || !stored.hasOwner(token) {
+	if fixture.posts != 1 || stored.ID != publication.SessionID || stored.ProjectID != catalogProjectID || stored.Location.Directory != catalogDirectory || stored.Title == nil || *stored.Title != title || !stored.hasOwner(token) {
 		t.Fatalf("primary registration = %+v, posts=%d", stored, fixture.posts)
 	}
 	if _, ok := stored.Metadata["client"]; !ok {
@@ -229,10 +294,8 @@ func TestPrimaryCatalogReconcilesLostCreateResponseByOwnershipToken(t *testing.T
 
 func TestPrimaryCatalogRetriesFailedCreateAndAmbiguousDelete(t *testing.T) {
 	fixture := &primaryCatalogFixture{sessions: map[string]catalogSession{}, rejectPost: true, children: []json.RawMessage{}}
-	primary := httptest.NewServer(http.HandlerFunc(fixture.serve))
-	defer primary.Close()
-	h := New(nil, nil, Config{FrontURL: primary.URL, FrontPassword: "secret", PilotURL: "https://pilot.example"})
-	publication := session.CatalogPublication{SessionID: "ses_retry", Token: "owned-token", Projection: json.RawMessage(`{"data":{"id":"ses_retry","location":{"directory":"/data/worktrees/root/root"}}}`)}
+	h := newTestCatalogHandler(t, fixture)
+	publication := testCatalogPublication("ses_retry")
 	if err := h.applyPrimaryCatalog(context.Background(), publication); err == nil {
 		t.Fatal("uncommitted primary create failure was acknowledged")
 	}
@@ -242,7 +305,7 @@ func TestPrimaryCatalogRetriesFailedCreateAndAmbiguousDelete(t *testing.T) {
 	fixture.rejectPost = false
 	fixture.sessions[publication.SessionID] = catalogSession{ID: publication.SessionID, Location: struct {
 		Directory string `json:"directory"`
-	}{Directory: "/data/worktrees/root/root"}, Metadata: map[string]json.RawMessage{catalogOwnerKey: json.RawMessage(`"owned-token"`)}}
+	}{Directory: catalogDirectory}, Metadata: map[string]json.RawMessage{catalogOwnerKey: json.RawMessage(`"owned-token"`)}}
 	fixture.loseDeleteResponse = true
 	if err := h.applyPrimaryCatalog(context.Background(), session.CatalogPublication{SessionID: publication.SessionID, Token: "owned-token", Deleted: true}); err == nil {
 		t.Fatal("lost primary delete response was acknowledged")
@@ -256,15 +319,110 @@ func TestPrimaryCatalogRetriesFailedCreateAndAmbiguousDelete(t *testing.T) {
 	}
 }
 
+func TestPrimaryCatalogRetriesProjectPreparationBeforeCreate(t *testing.T) {
+	tests := []struct {
+		name, directory, projectID string
+		helperStatus, locations    int
+	}{
+		{name: "helper failure", helperStatus: http.StatusServiceUnavailable},
+		{name: "helper unexpected success status", helperStatus: http.StatusOK},
+		{name: "wrong directory", directory: catalogDirectory + "/elsewhere", locations: 1},
+		{name: "wrong project", projectID: "wrong-project", locations: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fixture := &primaryCatalogFixture{
+				sessions: map[string]catalogSession{}, helperStatus: tt.helperStatus,
+				locationDirectory: tt.directory, locationProjectID: tt.projectID,
+			}
+			h := newTestCatalogHandler(t, fixture)
+			publication := testCatalogPublication("ses_retry_project")
+			if err := h.applyPrimaryCatalog(context.Background(), publication); err == nil {
+				t.Fatal("primary catalog accepted failed project preparation")
+			}
+			if fixture.ensures != 1 || fixture.locations != tt.locations || fixture.posts != 0 {
+				t.Fatalf("failed project preparation called helper=%d location=%d create=%d", fixture.ensures, fixture.locations, fixture.posts)
+			}
+			fixture.helperStatus, fixture.locationDirectory, fixture.locationProjectID = 0, "", ""
+			if err := h.applyPrimaryCatalog(context.Background(), publication); err != nil {
+				t.Fatalf("repair did not publish after project preparation recovered: %v", err)
+			}
+			stored := fixture.sessions[publication.SessionID]
+			if fixture.posts != 1 || stored.ProjectID != catalogProjectID || !stored.hasOwner(publication.Token) {
+				t.Fatalf("repair created %d sessions with stored value %+v", fixture.posts, stored)
+			}
+		})
+	}
+}
+
+func TestPrimaryCatalogRequiresWorkerProjectAndCanonicalDirectory(t *testing.T) {
+	fixture := &primaryCatalogFixture{sessions: map[string]catalogSession{}}
+	h := newTestCatalogHandler(t, fixture)
+	publication := testCatalogPublication("ses_invalid_project")
+	projection := publication.Projection
+	for _, invalid := range []string{
+		strings.Replace(string(projection), catalogProjectID, "", 1),
+		strings.Replace(string(projection), catalogDirectory, catalogDirectory+"/../"+catalogRootID, 1),
+	} {
+		publication.Projection = json.RawMessage(invalid)
+		if err := h.applyPrimaryCatalog(context.Background(), publication); err == nil {
+			t.Fatalf("primary catalog accepted invalid worker projection %s", invalid)
+		}
+	}
+	if fixture.ensures != 0 || fixture.locations != 0 || fixture.posts != 0 {
+		t.Fatalf("invalid worker projection called helper=%d location=%d create=%d", fixture.ensures, fixture.locations, fixture.posts)
+	}
+}
+
+func TestPrimaryCatalogRechecksAdoptedSessionIdentity(t *testing.T) {
+	const parentID = "ses_existing_parent"
+	publication := testCatalogPublication("ses_existing_child")
+	publication.ParentID = parentID
+	publication.Projection = json.RawMessage(`{"data":{"id":"ses_existing_child","parentID":"` + parentID + `","projectID":"` + catalogProjectID + `","location":{"directory":"` + catalogDirectory + `"}}}`)
+	existing := catalogSession{ID: publication.SessionID, ParentID: parentID, ProjectID: "legacy-directory-project", Metadata: map[string]json.RawMessage{
+		catalogOwnerKey: json.RawMessage(`"owned-token"`),
+	}}
+	existing.Location.Directory = catalogDirectory
+	fixture := &primaryCatalogFixture{sessions: map[string]catalogSession{existing.ID: existing}}
+	parent := catalogSession{ID: parentID, ProjectID: catalogProjectID, Metadata: map[string]json.RawMessage{catalogOwnerKey: json.RawMessage(`"parent-token"`)}}
+	parent.Location.Directory = catalogDirectory
+	fixture.sessions[parentID] = parent
+	publication.ParentOwnershipToken = "parent-token"
+	h := newTestCatalogHandler(t, fixture)
+	if err := h.applyPrimaryCatalog(context.Background(), publication); err == nil {
+		t.Fatal("matching location without session adoption was acknowledged")
+	}
+	fixture.onLocation = func() {
+		replaced := existing
+		replaced.ProjectID = catalogProjectID
+		replaced.Metadata = map[string]json.RawMessage{catalogOwnerKey: json.RawMessage(`"replaced-token"`)}
+		fixture.sessions[existing.ID] = replaced
+	}
+	if err := h.applyPrimaryCatalog(context.Background(), publication); !errors.Is(err, errPrimarySessionConflict) {
+		t.Fatalf("adoption with replaced ownership returned %v", err)
+	}
+	fixture.sessions[existing.ID] = existing
+	fixture.onLocation = func() {
+		adopted := existing
+		adopted.ProjectID = catalogProjectID
+		fixture.sessions[existing.ID] = adopted
+	}
+	if err := h.applyPrimaryCatalog(context.Background(), publication); err != nil {
+		t.Fatalf("adoption of a matching owned row failed: %v", err)
+	}
+	stored := fixture.sessions[existing.ID]
+	if fixture.posts != 0 || fixture.patches != 0 || stored.ID != existing.ID || stored.ParentID != parentID || stored.Location.Directory != catalogDirectory || !stored.hasOwner(publication.Token) {
+		t.Fatalf("project repair unexpectedly rewrote a session: posts=%d patches=%d stored=%+v", fixture.posts, fixture.patches, stored)
+	}
+}
+
 func TestPrimaryCatalogNeverClaimsOrDeletesForeignIDs(t *testing.T) {
 	foreign := catalogSession{ID: "ses_foreign", Location: struct {
 		Directory string `json:"directory"`
 	}{Directory: "/primary"}, Metadata: map[string]json.RawMessage{catalogOwnerKey: json.RawMessage(`"another-token"`)}}
 	fixture := &primaryCatalogFixture{sessions: map[string]catalogSession{"ses_foreign": foreign}}
-	primary := httptest.NewServer(http.HandlerFunc(fixture.serve))
-	defer primary.Close()
-	h := New(nil, nil, Config{FrontURL: primary.URL, FrontPassword: "secret", PilotURL: "https://pilot.example"})
-	publication := session.CatalogPublication{SessionID: foreign.ID, Token: "owned-token", Projection: json.RawMessage(`{"data":{"id":"ses_foreign","location":{"directory":"/primary"}}}`)}
+	h := newTestCatalogHandler(t, fixture)
+	publication := testCatalogPublication(foreign.ID)
 	if err := h.applyPrimaryCatalog(context.Background(), publication); !errors.Is(err, errPrimarySessionConflict) {
 		t.Fatalf("foreign live row publication error = %v", err)
 	}
@@ -272,8 +430,8 @@ func TestPrimaryCatalogNeverClaimsOrDeletesForeignIDs(t *testing.T) {
 	if err := h.applyPrimaryCatalog(context.Background(), publication); err != nil {
 		t.Fatalf("foreign row tombstone error = %v", err)
 	}
-	if fixture.deletes != 0 || fixture.posts != 0 {
-		t.Fatalf("foreign row was mutated: posts=%d deletes=%d", fixture.posts, fixture.deletes)
+	if fixture.deletes != 0 || fixture.posts != 0 || fixture.ensures != 0 {
+		t.Fatalf("foreign row publication triggered deletes=%d posts=%d project preparations=%d", fixture.deletes, fixture.posts, fixture.ensures)
 	}
 }
 

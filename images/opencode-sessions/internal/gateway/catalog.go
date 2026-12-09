@@ -10,9 +10,9 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"path"
 	"time"
 
+	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/projectcatalog"
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/session"
 	"github.com/jackc/pgx/v5"
 )
@@ -26,6 +26,7 @@ var errPrimarySessionConflict = errors.New("session ID is already in use on the 
 
 type catalogSession struct {
 	ID          string          `json:"id"`
+	ProjectID   string          `json:"projectID"`
 	ParentID    string          `json:"parentID"`
 	Title       *string         `json:"title"`
 	Agent       json.RawMessage `json:"agent"`
@@ -81,6 +82,55 @@ func (h *Handler) primaryRequest(ctx context.Context, method, endpoint string, p
 		req.Header.Set("Content-Type", "application/json")
 	}
 	return h.client.Do(req)
+}
+
+func (h *Handler) ensurePrimaryProject(ctx context.Context, input projectcatalog.EnsureRequest, projectID string) error {
+	body, err := json.Marshal(input)
+	if err != nil {
+		return err
+	}
+	endpoint, err := url.JoinPath(h.cfg.ProjectCatalogURL, projectcatalog.Path)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth(projectcatalog.Username, h.cfg.FrontPassword)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("primary project catalog helper returned HTTP %d", resp.StatusCode)
+	}
+
+	// Native location resolution adopts existing directory-derived session rows
+	// without recreating them. Resolve the exact worker location before publishing.
+	resp, err = h.primaryRequest(ctx, http.MethodGet, "/api/location?location%5Bdirectory%5D="+url.QueryEscape(input.Directory), nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("primary project location returned HTTP %d", resp.StatusCode)
+	}
+	var location struct {
+		Directory string `json:"directory"`
+		Project   struct {
+			ID string `json:"id"`
+		} `json:"project"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&location); err != nil {
+		return err
+	}
+	if location.Directory != input.Directory || location.Project.ID != projectID {
+		return errors.New("primary project location differs from its worker snapshot")
+	}
+	return nil
 }
 
 func (h *Handler) authenticateFront(req *http.Request) error {
@@ -171,8 +221,32 @@ func (h *Handler) applyPrimaryCatalog(ctx context.Context, publication session.C
 		return err
 	}
 	desired := envelope.Data
-	if desired.ID != id || !path.IsAbs(desired.Location.Directory) || publication.Token == "" {
+	directory, ok := projectcatalog.Directory(publication.RootID)
+	if !ok || desired.ID != id || desired.ProjectID == "" || desired.Location.Directory != directory || publication.Source == "" || publication.Token == "" {
 		return errors.New("invalid worker session catalog snapshot")
+	}
+	if current != nil && (current.ParentID != desired.ParentID || current.Location.Directory != directory) {
+		return errors.New("primary session catalog identity differs from its worker snapshot")
+	}
+	if err := h.ensurePrimaryProject(ctx, projectcatalog.EnsureRequest{RootID: publication.RootID, Source: publication.Source, Directory: directory}, desired.ProjectID); err != nil {
+		return err
+	}
+	if current != nil {
+		// Project resolution is an external native request and can mutate this row.
+		// Re-read its durable ownership marker and identity before any catalog write.
+		current, err = h.primarySession(ctx, http.MethodGet, id, nil)
+		if err != nil {
+			return err
+		}
+		if current == nil {
+			return errors.New("primary session disappeared during project resolution")
+		}
+		if !current.hasOwner(publication.Token) {
+			return errPrimarySessionConflict
+		}
+		if current.ParentID != desired.ParentID || current.Location.Directory != directory || current.ProjectID != desired.ProjectID {
+			return errors.New("primary session catalog identity differs from its worker snapshot")
+		}
 	}
 	if desired.Metadata == nil {
 		desired.Metadata = make(map[string]json.RawMessage, 1)
@@ -186,7 +260,7 @@ func (h *Handler) applyPrimaryCatalog(ctx context.Context, publication session.C
 			if err != nil {
 				return err
 			}
-			if !parent.hasOwner(publication.ParentOwnershipToken) || parent.Location.Directory != desired.Location.Directory {
+			if !parent.hasOwner(publication.ParentOwnershipToken) || parent.Location.Directory != directory || parent.ProjectID != desired.ProjectID {
 				return errors.New("worker parent session is not available in the primary catalog")
 			}
 		}
@@ -215,7 +289,7 @@ func (h *Handler) applyPrimaryCatalog(ctx context.Context, publication session.C
 			return errPrimarySessionConflict
 		}
 	}
-	if current.ParentID != desired.ParentID || current.Location.Directory != desired.Location.Directory {
+	if current.ParentID != desired.ParentID || current.Location.Directory != directory || current.ProjectID != desired.ProjectID {
 		return errors.New("primary session catalog identity differs from its worker snapshot")
 	}
 
