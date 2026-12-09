@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,63 +18,91 @@ import (
 	"github.com/btkostner/infrastructure/images/opencode-sessions/migrations"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
 func TestDirectorySelectorsRejectDisagreement(t *testing.T) {
 	r := httptest.NewRequest("GET", "/api/fs/read?location%5Bdirectory%5D=%2Fwork%2Fa", nil)
 	r.Header.Set("X-OpenCode-Directory", "/work/b")
-	if _, err := directoryOf(r); err == nil { t.Fatal("directory/header disagreement was admitted") }
+	if _, err := directoryOf(r); err == nil {
+		t.Fatal("directory/header disagreement was admitted")
+	}
 }
 func TestDirectorySelectorsNormalizeEquivalentPaths(t *testing.T) {
 	r := httptest.NewRequest("GET", "/api/fs/read?location%5Bdirectory%5D=%2Fwork%2Fa%2F.", nil)
 	r.Header.Set("X-OpenCode-Directory", "/work/a")
-	if got, err := directoryOf(r); err != nil || got != "/work/a" { t.Fatalf("directoryOf() = %q, %v", got, err) }
+	if got, err := directoryOf(r); err != nil || got != "/work/a" {
+		t.Fatalf("directoryOf() = %q, %v", got, err)
+	}
 }
 func TestDirectorySelectorsRejectRelativePath(t *testing.T) {
 	r := httptest.NewRequest("GET", "/api/fs/read?directory=relative", nil)
-	if _, err := directoryOf(r); err == nil { t.Fatal("relative directory was admitted") }
+	if _, err := directoryOf(r); err == nil {
+		t.Fatal("relative directory was admitted")
+	}
 }
 func TestWorkerGenerationFenceRejectsReplacement(t *testing.T) {
-	if !generationMatches("", "adopted") || !generationMatches("adopted", "adopted") || generationMatches("old", "new") { t.Fatal("worker generation fencing is incorrect") }
+	if !generationMatches("", "adopted") || !generationMatches("adopted", "adopted") || generationMatches("old", "new") {
+		t.Fatal("worker generation fencing is incorrect")
+	}
 }
 func TestPairingBypassesGlobalCredentialsOnlyOnExactGETRoute(t *testing.T) {
-	for _, tc := range []struct{ method, path string; want bool }{
+	for _, tc := range []struct {
+		method, path string
+		want         bool
+	}{
 		{http.MethodGet, "/auth/connect/code", true},
 		{http.MethodPost, "/auth/connect/code", false},
 		{http.MethodGet, "/auth/connect/code/extra", false},
 		{http.MethodGet, "/auth/connect/", false},
 	} {
 		r := httptest.NewRequest(tc.method, tc.path, nil)
-		if got := isPairingRedemption(r); got != tc.want { t.Errorf("%s %s pairing=%t, want %t", tc.method, tc.path, got, tc.want) }
+		if got := isPairingRedemption(r); got != tc.want {
+			t.Errorf("%s %s pairing=%t, want %t", tc.method, tc.path, got, tc.want)
+		}
 	}
 }
 func TestBasicAndCookieAuthentication(t *testing.T) {
-	h := &Handler{cfg: Config{FrontPassword:"secret", PilotURL:"https://pilot.example"}}
+	h := &Handler{cfg: Config{FrontPassword: "secret", PilotURL: "https://pilot.example"}}
 	r := httptest.NewRequest("GET", "https://pilot.example/api/info", nil)
-	r.Header.Set("Authorization", basic("opencode","secret"))
-	if !h.authorized(r) { t.Fatal("valid native Basic credentials rejected") }
+	r.Header.Set("Authorization", basic("opencode", "secret"))
+	if !h.authorized(r) {
+		t.Fatal("valid native Basic credentials rejected")
+	}
 	expires := time.Now().Add(time.Hour).Unix()
 	token := sessionToken("secret", strconv.FormatInt(expires, 10))
 	r = httptest.NewRequest("GET", "https://pilot.example/api/info", nil)
-	r.AddCookie(&http.Cookie{Name:"opencode_session", Value:token})
-	if !h.authorized(r) { t.Fatal("valid native session cookie rejected") }
+	r.AddCookie(&http.Cookie{Name: "opencode_session", Value: token})
+	if !h.authorized(r) {
+		t.Fatal("valid native session cookie rejected")
+	}
 	r.Header.Set("Origin", "https://other.example")
-	if h.authorized(r) { t.Fatal("cross-origin cookie request was accepted") }
+	if h.authorized(r) {
+		t.Fatal("cross-origin cookie request was accepted")
+	}
 }
 func TestWorkerEventFederationDropsHandshakeAndAddsLocation(t *testing.T) {
 	frame := []byte(federateEvent("data: {\"id\":\"e1\",\"type\":\"session.updated\",\"data\":{}}\n\n", "/work/tree"))
-	if len(frame) == 0 { t.Fatal("worker event was not federated") }
+	if len(frame) == 0 {
+		t.Fatal("worker event was not federated")
+	}
 	var got map[string]any
-	if err := json.Unmarshal(bytes.TrimSpace(bytes.TrimPrefix(frame, []byte("data: "))), &got); err != nil { t.Fatal(err) }
-	if got["location"].(map[string]any)["directory"] != "/work/tree" { t.Fatalf("federated location = %#v", got["location"]) }
-	if event := federateEvent("data: {\"id\":\"c\",\"type\":\"server.connected\",\"data\":{\"stream\":\"worker\"}}\n\n", "/work/tree"); event != nil { t.Fatal("worker handshake leaked to browser") }
+	if err := json.Unmarshal(bytes.TrimSpace(bytes.TrimPrefix(frame, []byte("data: "))), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["location"].(map[string]any)["directory"] != "/work/tree" {
+		t.Fatalf("federated location = %#v", got["location"])
+	}
+	if event := federateEvent("data: {\"id\":\"c\",\"type\":\"server.connected\",\"data\":{\"stream\":\"worker\"}}\n\n", "/work/tree"); event != nil {
+		t.Fatal("worker handshake leaked to browser")
+	}
 }
 
 func TestFrontPreservesPairingRedirectAndCookie(t *testing.T) {
 	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.SetCookie(w, &http.Cookie{Name:"opencode_session", Value:"paired"})
+		http.SetCookie(w, &http.Cookie{Name: "opencode_session", Value: "paired"})
 		http.Redirect(w, r, "/", http.StatusFound)
 	}))
 	defer front.Close()
-	h := &Handler{cfg:Config{FrontURL:front.URL, FrontPassword:"front", PilotURL:"https://pilot.example"}, client:&http.Client{CheckRedirect:func(*http.Request, []*http.Request) error{return http.ErrUseLastResponse}}}
+	h := &Handler{cfg: Config{FrontURL: front.URL, FrontPassword: "front", PilotURL: "https://pilot.example"}, client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	r := httptest.NewRequest(http.MethodGet, "https://pilot.example/auth/connect/code", nil)
 	w := httptest.NewRecorder()
 	h.front(w, r, "", true)
@@ -130,7 +158,10 @@ func TestInfoPassesThroughUpstreamErrors(t *testing.T) {
 }
 
 func TestUnauthenticatedPTYTicketRequiresExactWebSocketConnect(t *testing.T) {
-	for _, tc := range []struct{ method, path, connection, upgrade string; want bool }{
+	for _, tc := range []struct {
+		method, path, connection, upgrade string
+		want                              bool
+	}{
 		{http.MethodGet, "/api/pty/pty_abc/connect?ticket=one", "Upgrade", "websocket", true},
 		{http.MethodGet, "/api/experimental/persistent-pty/pty_abc/connect?ticket=one", "keep-alive, Upgrade", "websocket", true},
 		{http.MethodGet, "/api/pty/pty_abc?ticket=one", "Upgrade", "websocket", false},
@@ -154,13 +185,20 @@ func TestUnauthenticatedPTYTicketRequiresExactWebSocketConnect(t *testing.T) {
 	r.Header.Set("Connection", "Upgrade")
 	r.Header.Set("Upgrade", "websocket")
 	r.Header.Set("Sec-WebSocket-Version", "13")
-	if isPTYTicketUpgrade(r) { t.Fatal("WebSocket handshake without key was admitted") }
+	if isPTYTicketUpgrade(r) {
+		t.Fatal("WebSocket handshake without key was admitted")
+	}
 	r.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
 	r.Header.Del("Sec-WebSocket-Version")
-	if isPTYTicketUpgrade(r) { t.Fatal("unsupported WebSocket version was admitted") }
+	if isPTYTicketUpgrade(r) {
+		t.Fatal("unsupported WebSocket version was admitted")
+	}
 }
 func TestPTYConnectTokenRequiresTrustedOriginAndExactRoute(t *testing.T) {
-	for _, tc := range []struct{ method, path string; want bool }{
+	for _, tc := range []struct {
+		method, path string
+		want         bool
+	}{
 		{http.MethodPost, "/api/pty/pty_abc/connect-token", true},
 		{http.MethodPost, "/api/experimental/persistent-pty/pty_abc/connect-token", true},
 		{http.MethodGet, "/api/pty/pty_abc/connect-token", false},
@@ -171,7 +209,10 @@ func TestPTYConnectTokenRequiresTrustedOriginAndExactRoute(t *testing.T) {
 			t.Errorf("%s %s token route=%t, want %t", tc.method, tc.path, got, tc.want)
 		}
 	}
-	for _, tc := range []struct{ host, origin string; want bool }{
+	for _, tc := range []struct {
+		host, origin string
+		want         bool
+	}{
 		{"pilot.example", "https://pilot.example", true},
 		{"pilot.example", "", true},
 		{"attacker.example", "https://attacker.example", false},
@@ -201,11 +242,12 @@ func TestPTYConnectTokenRejectsMissingBrowserProof(t *testing.T) {
 			r.Header.Set("Authorization", basic("opencode", "secret"))
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
-			if w.Code != http.StatusForbidden { t.Fatalf("request status = %d, want 403", w.Code) }
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("request status = %d, want 403", w.Code)
+			}
 		})
 	}
 }
-
 
 func TestInfoMalformedSuccessDoesNotLeakUpstreamBody(t *testing.T) {
 	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -223,35 +265,51 @@ func TestInfoMalformedSuccessDoesNotLeakUpstreamBody(t *testing.T) {
 }
 func TestParkedSessionDetailUsesDurableProjectionWithoutWaking(t *testing.T) {
 	dsn := os.Getenv("OPENCODE_TEST_DATABASE_URL")
-	if dsn == "" { t.Skip("OPENCODE_TEST_DATABASE_URL is not set") }
+	if dsn == "" {
+		t.Skip("OPENCODE_TEST_DATABASE_URL is not set")
+	}
 	ctx := context.Background()
 	admin, err := pgxpool.New(ctx, dsn)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	const schema = "gateway_parked_session_test"
 	if _, err = admin.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE; CREATE SCHEMA `+schema); err != nil {
 		admin.Close()
 		t.Fatal(err)
 	}
 	config, err := pgxpool.ParseConfig(dsn)
-	if err != nil { admin.Close(); t.Fatal(err) }
+	if err != nil {
+		admin.Close()
+		t.Fatal(err)
+	}
 	config.ConnConfig.RuntimeParams["search_path"] = schema
 	db, err := pgxpool.NewWithConfig(ctx, config)
-	if err != nil { admin.Close(); t.Fatal(err) }
+	if err != nil {
+		admin.Close()
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		db.Close()
 		_, _ = admin.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
 		admin.Close()
 	})
 	store := session.New(db)
-	if err = store.Migrate(ctx, migrations.Initial); err != nil { t.Fatal(err) }
+	if err = store.Migrate(ctx, migrations.Initial); err != nil {
+		t.Fatal(err)
+	}
 	root, err := store.Admit(ctx, "https://example.invalid/source", "project")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	const sessionID = "ses_parked"
 	const projection = `{"data":{"id":"ses_parked","title":"stored session"}}`
 	if _, err = db.Exec(ctx, `INSERT INTO sessions(id,root_id,state,projection) VALUES ($1,$2,'ready',$3)`, sessionID, root.ID, projection); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.Exec(ctx, `UPDATE roots SET state='parked' WHERE id=$1`, root.ID); err != nil { t.Fatal(err) }
+	if _, err = db.Exec(ctx, `UPDATE roots SET state='parked' WHERE id=$1`, root.ID); err != nil {
+		t.Fatal(err)
+	}
 	h := &Handler{store: store, cfg: Config{FrontPassword: "secret"}}
 	r := httptest.NewRequest(http.MethodGet, "/api/session/"+sessionID, nil)
 	r.Header.Set("Authorization", basic("opencode", "secret"))
@@ -267,32 +325,41 @@ func TestParkedSessionDetailUsesDurableProjectionWithoutWaking(t *testing.T) {
 		t.Fatalf("parked session response = %d %s", w.Code, w.Body)
 	}
 	current, err := store.Root(ctx, root.ID)
-	if err != nil || current.State != "parked" { t.Fatalf("detail request woke parked root: state=%q err=%v", current.State, err) }
+	if err != nil || current.State != "parked" {
+		t.Fatalf("detail request woke parked root: state=%q err=%v", current.State, err)
+	}
 }
-
-
-
 
 func TestWorkerProxyReplacesCredentialsAndRemovesCookie(t *testing.T) {
 	var got http.Header
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got = r.Header.Clone()
-		if r.URL.Query().Has("auth_token") { t.Error("browser auth token reached worker") }
+		if r.URL.Query().Has("auth_token") {
+			t.Error("browser auth token reached worker")
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer upstream.Close()
 	target, err := url.Parse(upstream.URL)
-	if err != nil { t.Fatal(err) }
-	h := &Handler{cfg:Config{WorkerMaster:"master"}}
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{cfg: Config{WorkerMaster: "master"}}
 	r := httptest.NewRequest(http.MethodGet, "http://pilot.example/api/info?auth_token=browser", nil)
 	r.Header.Set("Authorization", basic("opencode", "browser"))
 	r.Header.Set("Cookie", "session=browser")
 	r.Header.Set(worker.TrustedHostHeader, "attacker.example")
 	w := httptest.NewRecorder()
 	h.proxyTo(w, r, target, "root-id", "generation-1")
-	if w.Code != http.StatusNoContent { t.Fatalf("proxy status=%d", w.Code) }
-	if got.Get("Authorization") != basic(worker.Username, worker.Secret("master", "root-id")) { t.Fatalf("worker Authorization=%q", got.Get("Authorization")) }
-	if got.Get("Cookie") != "" || got.Get(worker.GenerationHeader) != "generation-1" || got.Get(worker.TrustedHostHeader) != "" { t.Fatalf("unsafe worker headers: %v", got) }
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("proxy status=%d", w.Code)
+	}
+	if got.Get("Authorization") != basic(worker.Username, worker.Secret("master", "root-id")) {
+		t.Fatalf("worker Authorization=%q", got.Get("Authorization"))
+	}
+	if got.Get("Cookie") != "" || got.Get(worker.GenerationHeader) != "generation-1" || got.Get(worker.TrustedHostHeader) != "" {
+		t.Fatalf("unsafe worker headers: %v", got)
+	}
 }
 func TestGatewayForwardsConfiguredPTYHostInsteadOfClientHeader(t *testing.T) {
 	var gotHost, gotOrigin, gotTrusted string
@@ -302,7 +369,9 @@ func TestGatewayForwardsConfiguredPTYHostInsteadOfClientHeader(t *testing.T) {
 	}))
 	defer upstream.Close()
 	target, err := url.Parse(upstream.URL)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := &Handler{cfg: Config{WorkerMaster: "master", PilotURL: "https://pilot.example"}}
 	r := httptest.NewRequest(http.MethodGet, "https://pilot.example/api/pty/pty_abc/connect?ticket=real", nil)
 	r.Host = "pilot.example"
@@ -335,6 +404,18 @@ func TestStockWorktreePayloadAndBranchValidation(t *testing.T) {
 		if validWorktreeBranch(branch) {
 			t.Errorf("branch ref %q was accepted as a branch name", branch)
 		}
+	}
+}
+
+func TestSessionCreateIDFollowsPinnedOptionalSchema(t *testing.T) {
+	for _, payload := range []map[string]any{{}, {"id": nil}} {
+		id, err := sessionIDFromPayload(payload)
+		if err != nil || !strings.HasPrefix(id, "ses_") {
+			t.Fatalf("optional session ID = %q, %v", id, err)
+		}
+	}
+	if _, err := sessionIDFromPayload(map[string]any{"id": 4}); err == nil {
+		t.Fatal("non-string session ID was accepted")
 	}
 }
 
@@ -414,6 +495,82 @@ func TestNativeWorktreeAdmissionWithoutIdempotencyHeader(t *testing.T) {
 		t.Fatalf("admitted %d roots; want two independent stock reservations and one keyed reservation", len(roots))
 	}
 }
+
+func TestStockSessionCreateAdmitsCatalogAndReusesNativeID(t *testing.T) {
+	dsn := os.Getenv("OPENCODE_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("OPENCODE_TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	admin, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const schema = "gateway_direct_session_test"
+	if _, err = admin.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE; CREATE SCHEMA `+schema); err != nil {
+		admin.Close()
+		t.Fatal(err)
+	}
+	config, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		admin.Close()
+		t.Fatal(err)
+	}
+	config.ConnConfig.RuntimeParams["search_path"] = schema
+	db, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		admin.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close(); _, _ = admin.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`); admin.Close() })
+	store := session.New(db)
+	if err = store.Migrate(ctx, migrations.Initial); err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{store: store, cfg: Config{FrontPassword: "secret"},
+		sources: map[string]string{"/workspace/project": "https://example.invalid/source"},
+	}
+	request := func(target, body string) int {
+		t.Helper()
+		requestCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+		defer cancel()
+		r := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body)).WithContext(requestCtx)
+		r.Header.Set("Authorization", basic("opencode", "secret"))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	if status := request("/api/session?location%5Bdirectory%5D=%2Fworkspace%2Fhostile", `{"id":"ses_hostile"}`); status != http.StatusNotFound {
+		t.Fatalf("unknown catalog selector status = %d", status)
+	}
+	roots, err := store.Roots(ctx)
+	if err != nil || len(roots) != 0 {
+		t.Fatalf("unknown directory created roots: %d, %v", len(roots), err)
+	}
+
+	body := `{"id":"ses_mobile","title":"Mobile session","location":{"directory":"/workspace/project"}}`
+	if status := request("/api/session?location%5Bdirectory%5D=%2Fworkspace%2Fproject", body); status != http.StatusServiceUnavailable {
+		t.Fatalf("stock mobile create status = %d", status)
+	}
+	if status := request("/api/session?location%5Bdirectory%5D=%2Fworkspace%2Fproject", body); status != http.StatusServiceUnavailable {
+		t.Fatalf("same-ID retry status = %d", status)
+	}
+	roots, err = store.Roots(ctx)
+	if err != nil || len(roots) != 1 || roots[0].Source != "https://example.invalid/source" {
+		t.Fatalf("same-ID retries allocated roots=%+v, err=%v", roots, err)
+	}
+	var sessionCount int
+	if err = db.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE id='ses_mobile'`).Scan(&sessionCount); err != nil || sessionCount != 1 {
+		t.Fatalf("stock session reservations=%d, err=%v", sessionCount, err)
+	}
+	if status := request("/api/session", `{"title":"ID omitted by optional schema"}`); status != http.StatusServiceUnavailable {
+		t.Fatalf("schema-valid missing-ID create status = %d", status)
+	}
+	if err = db.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE id LIKE 'ses_%'`).Scan(&sessionCount); err != nil || sessionCount != 2 {
+		t.Fatalf("missing-ID schema admission created %d sessions, err=%v", sessionCount, err)
+	}
+}
 func TestPassiveNativeRequestsDoNotWakeParkedWorkers(t *testing.T) {
 	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
 		if shouldWakeWorker(method) {
@@ -424,4 +581,3 @@ func TestPassiveNativeRequestsDoNotWakeParkedWorkers(t *testing.T) {
 		t.Fatal("native mutation did not request worker activation")
 	}
 }
-

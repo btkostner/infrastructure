@@ -455,6 +455,87 @@ func TestWorktreeAdmissionSeparatesHeaderlessRequestsAndReplaysExplicitKeys(t *t
 	}
 }
 
+func TestConcurrentDirectSessionAdmissionReusesOneIsolatedRoot(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	const sessionID = "ses_direct_retry"
+	payload := json.RawMessage(`{"id":"ses_direct_retry","location":{"directory":"/workspace/project"}}`)
+	const callers = 12
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- s.AdmitSessionCreate(ctx, "https://example.invalid/source", "/workspace/project", sessionID, payload)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	roots, err := s.Roots(ctx)
+	if err != nil || len(roots) != 1 {
+		t.Fatalf("direct retries allocated %d roots: %v", len(roots), err)
+	}
+	var sessions, creates int
+	if err = s.db.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE id=$1`, sessionID).Scan(&sessions); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.db.QueryRow(ctx, `SELECT count(*) FROM operations WHERE id=$1 AND root_id=$2 AND kind='create'`, "create-"+sessionID, roots[0].ID).Scan(&creates); err != nil {
+		t.Fatal(err)
+	}
+	if sessions != 1 || creates != 1 {
+		t.Fatalf("session/create reservations = %d/%d", sessions, creates)
+	}
+	if err = s.BindWorktree(ctx, roots[0].ID, "/work/isolated/"+roots[0].ID, "/data/worktrees/"+roots[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	directory := "/work/isolated/" + roots[0].ID
+	if err = s.SetSessionCreateDirectory(ctx, roots[0].ID, directory); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.SetWorker(ctx, roots[0].ID, "claim", "sandbox", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	op, err := s.ClaimOperation(ctx, "create-"+sessionID, "generation-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queued map[string]any
+	if err = json.Unmarshal(op.Body, &queued); err != nil {
+		t.Fatal(err)
+	}
+	if got := queued["location"].(map[string]any)["directory"]; got != directory {
+		t.Fatalf("native create location = %v, want isolated directory %q", got, directory)
+	}
+	response := json.RawMessage(`{"data":{"id":"ses_direct_retry","location":{"directory":"` + directory + `"}}}`)
+	if err = s.ObserveSessionCreate(ctx, op, "", directory, 200, response, "application/json"); err != nil {
+		t.Fatal(err)
+	}
+	status, result, contentType, err := s.SessionCreateResult(ctx, sessionID)
+	if err != nil || status != 200 || contentType != "application/json" || string(result) != string(response) {
+		t.Fatalf("native create result = %d %s %s, err=%v", status, contentType, result, err)
+
+	}
+	if _, err = s.RequestSessionDelete(ctx, roots[0].ID, sessionID, "/api/session/"+sessionID); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.AdmitSessionCreate(ctx, "https://example.invalid/source", "/workspace/project", sessionID, payload); !errors.Is(err, ErrSessionCreateGone) {
+		t.Fatalf("deleted session ID retry error = %v", err)
+	}
+
+	if _, err = s.db.Exec(ctx, `UPDATE roots SET state='expired' WHERE id=$1`, roots[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.AdmitSessionCreate(ctx, "https://example.invalid/source", "/workspace/project", sessionID, payload); !errors.Is(err, ErrSessionCreateGone) {
+		t.Fatalf("expired session ID retry error = %v", err)
+	}
+}
+
 func TestAbandonedWorktreeReservationCanExpire(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()

@@ -22,10 +22,10 @@ type Operation struct {
 	ID, RootID, Kind, Subject, State, Attempt, Generation              string
 	RequestKey, NativeID, Method, Path, ContentType, ResultContentType string
 	NotificationBinding                                                string
-	Payload                                                             json.RawMessage
-	Body, Result                                                        []byte
-	Status                                                              *int
-	LeaseUntil                                                          *time.Time
+	Payload                                                            json.RawMessage
+	Body, Result                                                       []byte
+	Status                                                             *int
+	LeaseUntil                                                         *time.Time
 }
 
 func New(db *pgxpool.Pool) *Store { return &Store{db: db} }
@@ -97,6 +97,22 @@ func (s *Store) ResolveSession(ctx context.Context, id string) (Root, error) {
 		return Root{}, e
 	}
 	return s.Root(ctx, rootID)
+}
+
+func (s *Store) RootForSession(ctx context.Context, sessionID string) (Root, error) {
+	var rootID string
+	if err := s.db.QueryRow(ctx, `SELECT root_id FROM sessions WHERE id=$1`, sessionID).Scan(&rootID); err != nil {
+		return Root{}, err
+	}
+	return s.Root(ctx, rootID)
+}
+
+func NewNativeSessionID() (string, error) {
+	id, err := randomID()
+	if err != nil {
+		return "", err
+	}
+	return "ses_" + id, nil
 }
 func (s *Store) ResolveDirectory(ctx context.Context, d string) (Root, error) {
 	var id string
@@ -323,6 +339,36 @@ func (s *Store) BindWorktree(ctx context.Context, rootID, directory, nativeRoot 
 		return errors.New("worktree reservation is fenced or its directory is immutable")
 	}
 	return nil
+}
+
+// SetSessionCreateDirectory binds a direct create operation to its allocated native worktree.
+func (s *Store) SetSessionCreateDirectory(ctx context.Context, rootID, directory string) error {
+	tag, err := s.db.Exec(ctx, `UPDATE operations o SET
+		payload=jsonb_set(o.payload,'{location}',jsonb_build_object('directory',$2::text),true),
+		body=convert_to(jsonb_set(o.payload,'{location}',jsonb_build_object('directory',$2::text),true)::text,'UTF8')
+		FROM roots r
+		WHERE o.root_id=$1 AND o.kind='create' AND o.id='create-'||o.subject
+		AND r.id=o.root_id AND r.state='active' AND r.phase='prepared' AND r.directory=$2 AND o.state='queued'
+		AND EXISTS(SELECT 1 FROM operations p WHERE p.root_id=o.root_id AND p.kind='prepare' AND p.payload->>'sessionID'=o.subject)`,
+		rootID, directory)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 1 {
+		return nil
+	}
+	var count int
+	if err = s.db.QueryRow(ctx, `SELECT count(*) FROM operations o JOIN roots r ON r.id=o.root_id
+		WHERE o.root_id=$1 AND o.kind='create' AND o.id='create-'||o.subject
+		AND r.state='active' AND r.phase='prepared' AND r.directory=$2 AND o.state IN ('queued','running','done')
+		AND EXISTS(SELECT 1 FROM operations p WHERE p.root_id=o.root_id AND p.kind='prepare' AND p.payload->>'sessionID'=o.subject)`,
+		rootID, directory).Scan(&count); err != nil {
+		return err
+	}
+	if count == 0 {
+		return nil
+	}
+	return errors.New("direct session create operation is no longer queued")
 }
 
 func (s *Store) RootByResourceName(ctx context.Context, name string) (Root, error) {
