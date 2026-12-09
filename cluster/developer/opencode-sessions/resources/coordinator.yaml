@@ -89,7 +89,7 @@ spec:
                   name: opencode-pilot-secrets
                   key: worker_master_password
             - name: OPENCODE_PILOT_URL
-              value: https://opencode-pilot.btkostner.network
+              value: https://opencode.btkostner.network
             - name: OPENCODE_PROJECTS_JSON
               valueFrom:
                 configMapKeyRef:
