@@ -18,3 +18,13 @@ func TestScaleTargetDoesNotOwnReplicasAndKeepsPilotCooldown(t *testing.T) {
 		t.Fatalf("pilot cooldownPeriod = %v, want 120 seconds", scaledSpec["cooldownPeriod"])
 	}
 }
+
+func TestDesiredReplicasReadsKEDAField(t *testing.T) {
+	for _, want := range []int64{0, 1} {
+		obj := map[string]any{"spec": map[string]any{"replicas": want}}
+		got, err := desiredReplicas(obj)
+		if err != nil || got != want {
+			t.Fatalf("desired replicas = %d, %v; want %d", got, err, want)
+		}
+	}
+}

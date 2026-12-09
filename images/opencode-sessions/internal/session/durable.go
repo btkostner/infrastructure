@@ -29,11 +29,14 @@ func scanOperation(row pgx.Row) (Operation, error) {
 	return op, err
 }
 
-// AdmitWorktree atomically returns the same preparing root for retries of one client request.
-func (s *Store) AdmitWorktree(ctx context.Context, source, project, key string) (Root, error) {
-	if key == "" {
-		return Root{}, errors.New("worktree idempotency key is required")
-	}
+// WorktreeAdmission identifies a request against the configured repository catalog.
+type WorktreeAdmission struct {
+	Source, Project, From, Branch, Key string
+	AllowLegacyReplay                  bool
+}
+
+// AdmitWorktree reserves a new root unless an explicit key replays the same request.
+func (s *Store) AdmitWorktree(ctx context.Context, in WorktreeAdmission) (Root, error) {
 	id, err := randomID()
 	if err != nil {
 		return Root{}, err
@@ -43,23 +46,50 @@ func (s *Store) AdmitWorktree(ctx context.Context, source, project, key string) 
 		return Root{}, err
 	}
 	defer tx.Rollback(ctx)
-	_, err = tx.Exec(ctx, `INSERT INTO roots(id,source,project,admission_key) VALUES($1,$2,$3,$4) ON CONFLICT(source,project,admission_key) WHERE admission_key IS NOT NULL DO NOTHING`, id, source, project, key)
+	// A NULL key never conflicts with client keys or with another headerless request.
+	tag, err := tx.Exec(ctx, `INSERT INTO roots(id,source,project,admission_key)
+		VALUES($1,$2,$3,NULLIF($4,'')) ON CONFLICT(source,project,admission_key)
+		WHERE admission_key IS NOT NULL DO NOTHING`, id, in.Source, in.Project, in.Key)
 	if err != nil {
 		return Root{}, err
 	}
-	var r Root
-	err = tx.QueryRow(ctx, `SELECT id,source,project,COALESCE(directory,''),COALESCE(native_root,''),state,phase,claim_uid,sandbox_uid,generation,idle_since,observed_at FROM roots WHERE source=$1 AND project=$2 AND admission_key=$3 FOR UPDATE`, source, project, key).Scan(&r.ID, &r.Source, &r.Project, &r.Directory, &r.NativeRoot, &r.State, &r.Phase, &r.ClaimUID, &r.SandboxUID, &r.Generation, &r.IdleSince, &r.ObservedAt)
-	if err != nil {
-		return Root{}, err
+	root := Root{ID: id, Source: in.Source, Project: in.Project, State: "active", Phase: "preparing"}
+	if tag.RowsAffected() == 1 {
+		_, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,payload)
+			VALUES('prepare-'||$1,$1,'prepare',$1,jsonb_build_object('from',$2::text,'branch',$3::text))`,
+			id, in.From, in.Branch)
+	} else {
+		var from, branch string
+		err = tx.QueryRow(ctx, `SELECT r.id,COALESCE(r.directory,''),COALESCE(r.native_root,''),r.state,r.phase,
+			r.claim_uid,r.sandbox_uid,r.generation,r.idle_since,r.observed_at,
+			COALESCE(o.payload->>'from',''),COALESCE(o.payload->>'branch','')
+			FROM roots r JOIN operations o ON o.id='prepare-'||r.id
+			WHERE r.source=$1 AND r.project=$2 AND r.admission_key=$3`, in.Source, in.Project, in.Key).
+			Scan(&root.ID, &root.Directory, &root.NativeRoot, &root.State, &root.Phase,
+				&root.ClaimUID, &root.SandboxUID, &root.Generation, &root.IdleSince, &root.ObservedAt, &from, &branch)
+		if err == nil && (branch != in.Branch || from != in.From && !(from == "" && in.AllowLegacyReplay)) {
+			return Root{}, ErrMutationConflict
+		}
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,payload) VALUES($1,$2,'prepare',$2,'{}') ON CONFLICT(id) DO NOTHING`, `prepare-`+r.ID, r.ID)
 	if err != nil {
 		return Root{}, err
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return Root{}, err
 	}
-	return r, nil
+	return root, nil
+}
+
+func (s *Store) WorktreeBranch(ctx context.Context, rootID string) (string, error) {
+	var branch string
+	err := s.db.QueryRow(ctx, `SELECT COALESCE(payload->>'branch','') FROM operations WHERE id='prepare-'||$1`, rootID).Scan(&branch)
+	return branch, err
+}
+
+func (s *Store) FailWorktree(ctx context.Context, rootID string) error {
+	_, err := s.db.Exec(ctx, `UPDATE roots SET phase='failed',updated_at=clock_timestamp()
+		WHERE id=$1 AND state='active' AND phase='preparing'`, rootID)
+	return err
 }
 
 // EnqueueMutation durably records the exact native request before any worker lookup.

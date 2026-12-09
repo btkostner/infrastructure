@@ -20,10 +20,6 @@ import (
 	"k8s.io/client-go/dynamic"
 )
 
-const (
-	replicaPath = "spec.replicas"
-)
-
 var (
 	sessionScaleGVR = schema.GroupVersionResource{Group: "sessions.btkostner.network", Version: "v1alpha1", Resource: "sessionscales"}
 	claimGVR        = schema.GroupVersionResource{Group: "extensions.agents.x-k8s.io", Version: "v1beta1", Resource: "sandboxclaims"}
@@ -117,7 +113,11 @@ func (b *Bridge) DesiredReplicas(ctx context.Context, r session.Root) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	n, found, err := unstructured.NestedInt64(obj.Object, replicaPath)
+	return desiredReplicas(obj.Object)
+}
+
+func desiredReplicas(obj map[string]any) (int64, error) {
+	n, found, err := unstructured.NestedInt64(obj, "spec", "replicas")
 	if err != nil {
 		return 0, err
 	}

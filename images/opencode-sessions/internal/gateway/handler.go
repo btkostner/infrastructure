@@ -165,6 +165,16 @@ func (h *Handler) PrepareWorktree(ctx context.Context, root session.Root) error 
 	ip, _, _, generation, err := h.bridge.ResolveReadyWorker(ctx, root)
 	if err != nil { return err }
 	if root.Generation == "" || root.Generation != generation { return errors.New("worktree preparation generation is not durably adopted") }
+	return h.prepareNativeWorktree(ctx, root, ip, generation)
+}
+
+func (h *Handler) prepareNativeWorktree(ctx context.Context, root session.Root, ip, generation string) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	branch, err := h.store.WorktreeBranch(ctx, root.ID)
+	if err != nil {
+		return err
+	}
 	password := worker.Secret(h.cfg.WorkerMaster, root.ID)
 	location, err := h.native(ctx, ip, http.MethodGet, "/api/location", nil, root.ID, generation, password)
 	if err != nil { return err }; defer location.Body.Close()
@@ -191,16 +201,27 @@ func (h *Handler) PrepareWorktree(ctx context.Context, root session.Root) error 
 		if decodeErr != nil || check.StatusCode != http.StatusOK || actual.Directory != expectedDirectory || actual.Project["id"] != projectID {
 			return errors.New("existing native worktree does not match its reserved root")
 		}
-		if err = h.store.BindWorktree(ctx, root.ID, expectedDirectory, nativeRoot); err != nil { return err }
-		return h.store.CompletePrepare(ctx, root.ID)
+		return h.store.BindWorktree(ctx, root.ID, expectedDirectory, nativeRoot)
 	}
-	response, err := h.native(ctx, ip, http.MethodPost, "/api/worktree", map[string]any{"projectID": projectID, "from": "/data/source", "directory": nativeRoot, "name": path.Base(root.ID)}, root.ID, generation, password)
+	input := map[string]string{"projectID": projectID, "from": "/data/source", "directory": nativeRoot, "name": path.Base(root.ID)}
+	if branch != "" {
+		// The worker clones only the catalog source; select its branch, not a tag or revision expression.
+		input["branch"] = worktreeBranchRef(branch)
+	}
+	response, err := h.native(ctx, ip, http.MethodPost, "/api/worktree", input, root.ID, generation, password)
 	if err != nil { return err }; defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 { return errors.New("native worktree creation failed") }
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		err := errors.New("native worktree creation failed")
+		if response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusNotFound {
+			return errors.Join(err, h.store.FailWorktree(ctx, root.ID))
+		}
+		return err
+	}
 	var result struct { Directory string `json:"directory"` }
-	if err = json.NewDecoder(response.Body).Decode(&result); err != nil || result.Directory == "" { return errors.New("invalid native worktree response") }
-	if err = h.store.BindWorktree(ctx, root.ID, result.Directory, nativeRoot); err != nil { return err }
-	return h.store.CompletePrepare(ctx, root.ID)
+	if err = json.NewDecoder(response.Body).Decode(&result); err != nil || result.Directory != expectedDirectory {
+		return errors.New("native worktree did not match its reserved directory")
+	}
+	return h.store.BindWorktree(ctx, root.ID, expectedDirectory, nativeRoot)
 }
 func (h *Handler) createWorktree(w http.ResponseWriter, r *http.Request) {
 	directory, err := directoryOf(r)
@@ -215,23 +236,58 @@ func (h *Handler) createWorktree(w http.ResponseWriter, r *http.Request) {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&input); err != nil { http.Error(w, "invalid worktree request", 400); return }
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF { http.Error(w, "invalid worktree request", 400); return }
 	if input.From == "" { input.From = h.seedDirectory() }
 	if input.ProjectID == "" { http.Error(w, "projectID is required", 400); return }
-	if input.Name != "" || input.Branch != "" || input.Directory != "" { http.Error(w, "custom worktree name, branch, and directory are not supported", 400); return }
+	if input.Name != "" || input.Directory != "" { http.Error(w, "custom worktree name and directory are not supported", 400); return }
+	if input.Branch != "" && !validWorktreeBranch(input.Branch) { http.Error(w, "invalid worktree base branch", 400); return }
 	source, ok := h.sources[input.From]
 	if !ok || source == "" { http.Error(w, "unknown project source", 404); return }
 	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	if key == "" { http.Error(w, "Idempotency-Key is required", 400); return }
-	root, err := h.store.AdmitWorktree(r.Context(), source, input.ProjectID, key)
-	if err != nil { http.Error(w, err.Error(), 409); return }
+	root, err := h.store.AdmitWorktree(r.Context(), session.WorktreeAdmission{
+		Source: source, Project: input.ProjectID, From: input.From, Branch: input.Branch, Key: key,
+		AllowLegacyReplay: input.From == h.seedDirectory(),
+	})
+	if errors.Is(err, session.ErrMutationConflict) { http.Error(w, err.Error(), http.StatusConflict); return }
+	if err != nil { http.Error(w, "worktree admission unavailable", http.StatusServiceUnavailable); return }
 	ticker := time.NewTicker(pollInterval); defer ticker.Stop()
 	for {
-		current, e := h.store.Root(r.Context(), root.ID)
-		if e != nil { http.Error(w, e.Error(), 503); return }
-		if current.Phase == "prepared" && current.Directory != "" { writeJSON(w, 200, map[string]string{"directory": current.Directory}); return }
-		if current.Phase == "failed" { http.Error(w, "worktree preparation failed", 502); return }
-		select { case <-r.Context().Done(): http.Error(w, "worktree preparation continues; retry with the same Idempotency-Key", 503); return; case <-ticker.C: }
+		if root.Phase == "failed" { http.Error(w, "worktree preparation failed", http.StatusBadGateway); return }
+		if root.State == "expiring" || root.State == "expired" { http.Error(w, "worktree reservation expired", http.StatusGone); return }
+		if root.Phase == "prepared" && root.Directory != "" { writeJSON(w, http.StatusOK, map[string]string{"directory": root.Directory}); return }
+		select {
+		case <-r.Context().Done():
+			message := "worktree preparation continues; check the worktree list"
+			if key != "" { message = "worktree preparation continues; retry with the same Idempotency-Key" }
+			http.Error(w, message, http.StatusServiceUnavailable)
+			return
+		case <-ticker.C:
+		}
+		root, err = h.store.Root(r.Context(), root.ID)
+		if err != nil { http.Error(w, "worktree status unavailable", http.StatusServiceUnavailable); return }
 	}
+}
+
+func validWorktreeBranch(branch string) bool {
+	if branch == "HEAD" || branch == "@" || strings.HasPrefix(branch, "-") || strings.HasPrefix(branch, "refs/") || strings.HasSuffix(branch, ".") ||
+		strings.Contains(branch, "..") || strings.Contains(branch, "@{") || strings.ContainsAny(branch, "~^:?*[\\") {
+		return false
+	}
+	for _, c := range branch {
+		if c <= ' ' || c == 127 {
+			return false
+		}
+	}
+	for component := range strings.SplitSeq(branch, "/") {
+		if component == "" || strings.HasPrefix(component, ".") || strings.HasSuffix(component, ".lock") {
+			return false
+		}
+	}
+	return true
+}
+
+func worktreeBranchRef(branch string) string {
+	return "refs/remotes/origin/" + branch
 }
 
 
@@ -423,7 +479,13 @@ func (h *Handler) listActive(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) worktrees(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet { http.Error(w, "worktree mutation requires a supported durable operation", http.StatusNotImplemented); return }
 	project := r.URL.Query().Get("projectID"); roots, err := h.store.Roots(r.Context()); if err != nil { http.Error(w, err.Error(), 503); return }
-	list := make([]map[string]string, 0); for _, root := range roots { if root.Project == project && root.Directory != "" { list = append(list, map[string]string{"directory": root.Directory}) } }; writeJSON(w, 200, list)
+	list := make([]map[string]string, 0)
+	for _, root := range roots {
+		if root.Project == project && root.State != "expiring" && root.Phase == "prepared" && root.Directory != "" {
+			list = append(list, map[string]string{"directory": root.Directory})
+		}
+	}
+	writeJSON(w, http.StatusOK, list)
 }
 
 func (h *Handler) front(w http.ResponseWriter, r *http.Request, directory string, pairing bool) {

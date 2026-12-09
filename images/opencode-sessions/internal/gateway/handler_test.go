@@ -2,16 +2,22 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
+	"strings"
 	"net/url"
+	"os"
+	"strconv"
 	"testing"
 	"time"
-	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/worker"
-)
 
+	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/session"
+	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/worker"
+	"github.com/btkostner/infrastructure/images/opencode-sessions/migrations"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
 func TestDirectorySelectorsRejectDisagreement(t *testing.T) {
 	r := httptest.NewRequest("GET", "/api/fs/read?location%5Bdirectory%5D=%2Fwork%2Fa", nil)
 	r.Header.Set("X-OpenCode-Directory", "/work/b")
@@ -96,5 +102,105 @@ func TestWorkerProxyReplacesCredentialsAndRemovesCookie(t *testing.T) {
 	if w.Code != http.StatusNoContent { t.Fatalf("proxy status=%d", w.Code) }
 	if got.Get("Authorization") != basic(worker.Username, worker.Secret("master", "root-id")) { t.Fatalf("worker Authorization=%q", got.Get("Authorization")) }
 	if got.Get("Cookie") != "" || got.Get(worker.GenerationHeader) != "generation-1" { t.Fatalf("unsafe worker headers: %v", got) }
+}
+
+func TestStockWorktreePayloadAndBranchValidation(t *testing.T) {
+	var payload struct {
+		ProjectID string `json:"projectID"`
+		From      string `json:"from"`
+		Branch    string `json:"branch"`
+	}
+	body := []byte(`{"projectID":"project-id","from":"/workspace/project","branch":"main"}`)
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.ProjectID != "project-id" || payload.From != "/workspace/project" || !validWorktreeBranch(payload.Branch) {
+		t.Fatalf("native browser worktree payload parsed as %+v", payload)
+	}
+	if got := worktreeBranchRef(payload.Branch); got != "refs/remotes/origin/main" {
+		t.Fatalf("requested main branch mapped to %q", got)
+	}
+	for _, branch := range []string{"../other", "-c", "main~1", "main^{tree}", "refs/heads/main"} {
+		if validWorktreeBranch(branch) {
+			t.Errorf("branch ref %q was accepted as a branch name", branch)
+		}
+	}
+}
+
+func TestNativeWorktreeAdmissionWithoutIdempotencyHeader(t *testing.T) {
+	dsn := os.Getenv("OPENCODE_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("OPENCODE_TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	admin, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const schema = "gateway_native_worktree_test"
+	if _, err = admin.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE; CREATE SCHEMA `+schema); err != nil {
+		admin.Close()
+		t.Fatal(err)
+	}
+	config, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		admin.Close()
+		t.Fatal(err)
+	}
+	config.ConnConfig.RuntimeParams["search_path"] = schema
+	db, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		admin.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		db.Close()
+		_, _ = admin.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
+		admin.Close()
+	})
+	store := session.New(db)
+	if err = store.Migrate(ctx, migrations.Initial); err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{
+		store:   store,
+		sources: map[string]string{"/workspace/project": "https://example.invalid/source"},
+	}
+	body := `{"projectID":"project-id","from":"/workspace/project","branch":"main"}`
+	admit := func(key, requestBody string) int {
+		t.Helper()
+		requestCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		r := httptest.NewRequest(http.MethodPost, "/api/worktree", strings.NewReader(requestBody)).WithContext(requestCtx)
+		if key != "" {
+			r.Header.Set("Idempotency-Key", key)
+		}
+		w := httptest.NewRecorder()
+		h.createWorktree(w, r)
+		return w.Code
+	}
+	if status := admit("", body); status != http.StatusServiceUnavailable {
+		t.Fatalf("stock browser payload without Idempotency-Key status=%d", status)
+	}
+	if status := admit("", body); status != http.StatusServiceUnavailable {
+		t.Fatalf("second distinct stock request status=%d", status)
+	}
+	keyedBody := `{"projectID":"project-id","from":"/workspace/project","branch":"main"}`
+	if status := admit("stable-key", keyedBody); status != http.StatusServiceUnavailable {
+		t.Fatalf("first explicit-key request status=%d", status)
+	}
+	if status := admit("stable-key", keyedBody); status != http.StatusServiceUnavailable {
+		t.Fatalf("explicit-key replay status=%d", status)
+	}
+	if status := admit("stable-key", `{"projectID":"project-id","from":"/workspace/project","branch":"release"}`); status != http.StatusConflict {
+		t.Fatalf("explicit-key branch conflict status=%d", status)
+	}
+	roots, err := store.Roots(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roots) != 3 {
+		t.Fatalf("admitted %d roots; want two independent stock reservations and one keyed reservation", len(roots))
+	}
 }
 

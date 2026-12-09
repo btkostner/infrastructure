@@ -41,30 +41,33 @@ func randomID() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// Admit atomically reserves an immutable root incarnation and records durable bootstrap demand.
 func (s *Store) Admit(ctx context.Context, source, project string) (Root, error) {
-	id, e := randomID()
-	if e != nil {
-		return Root{}, e
+	id, err := randomID()
+	if err != nil {
+		return Root{}, err
 	}
-	tx, e := s.db.Begin(ctx)
-	if e != nil {
-		return Root{}, e
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return Root{}, err
 	}
 	defer tx.Rollback(ctx)
-	var r Root
-	e = tx.QueryRow(ctx, `INSERT INTO roots(id,source,project) VALUES($1,$2,$3) RETURNING id,source,project,COALESCE(directory,''),COALESCE(native_root,''),state,phase,claim_uid,sandbox_uid,generation,idle_since,observed_at`, id, source, project).Scan(&r.ID, &r.Source, &r.Project, &r.Directory, &r.NativeRoot, &r.State, &r.Phase, &r.ClaimUID, &r.SandboxUID, &r.Generation, &r.IdleSince, &r.ObservedAt)
-	if e != nil {
-		return Root{}, e
+	var root Root
+	err = tx.QueryRow(ctx, `INSERT INTO roots(id,source,project) VALUES($1,$2,$3)
+		RETURNING id,source,project,COALESCE(directory,''),COALESCE(native_root,''),state,phase,
+		claim_uid,sandbox_uid,generation,idle_since,observed_at`, id, source, project).
+		Scan(&root.ID, &root.Source, &root.Project, &root.Directory, &root.NativeRoot, &root.State,
+			&root.Phase, &root.ClaimUID, &root.SandboxUID, &root.Generation, &root.IdleSince, &root.ObservedAt)
+	if err != nil {
+		return Root{}, err
 	}
-	_, e = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,payload) VALUES($1,$2,'prepare',$2,'{}')`, "prepare-"+id, id)
-	if e != nil {
-		return Root{}, e
+	if _, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,payload)
+		VALUES($1,$2,'prepare',$2,'{}')`, "prepare-"+id, id); err != nil {
+		return Root{}, err
 	}
-	if e = tx.Commit(ctx); e != nil {
-		return Root{}, e
+	if err = tx.Commit(ctx); err != nil {
+		return Root{}, err
 	}
-	return r, nil
+	return root, nil
 }
 func (s *Store) Root(ctx context.Context, id string) (Root, error) {
 	var r Root
@@ -302,21 +305,24 @@ func (s *Store) SetWorker(ctx context.Context, rootID, claimUID, sandboxUID, gen
 }
 
 func (s *Store) BindWorktree(ctx context.Context, rootID, directory, nativeRoot string) error {
-	tag, err := s.db.Exec(ctx, `UPDATE roots SET directory=$2,native_root=$3,phase='prepared',updated_at=clock_timestamp() WHERE id=$1 AND state='active' AND directory IS NULL`, rootID, directory, nativeRoot)
+	var bound bool
+	err := s.db.QueryRow(ctx, `WITH bound AS (
+		UPDATE roots SET directory=$2,native_root=$3,phase='prepared',updated_at=clock_timestamp()
+		WHERE id=$1 AND state='active' AND (
+			(phase='preparing' AND directory IS NULL) OR
+			(phase='prepared' AND directory=$2 AND native_root=$3)
+		) RETURNING id
+	), completed AS (
+		UPDATE operations SET state='done',lease_until=NULL
+		WHERE root_id IN (SELECT id FROM bound) AND kind='prepare' AND state<>'done'
+	) SELECT EXISTS(SELECT 1 FROM bound)`, rootID, directory, nativeRoot).Scan(&bound)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 1 {
-		return nil
+	if !bound {
+		return errors.New("worktree reservation is fenced or its directory is immutable")
 	}
-	root, err := s.Root(ctx, rootID)
-	if err != nil {
-		return err
-	}
-	if root.Directory == directory && root.NativeRoot == nativeRoot {
-		return nil
-	}
-	return errors.New("root directory is immutable")
+	return nil
 }
 
 func (s *Store) RootByResourceName(ctx context.Context, name string) (Root, error) {
@@ -344,10 +350,6 @@ func (s *Store) RootByResourceName(ctx context.Context, name string) (Root, erro
 	return s.Root(ctx, id)
 }
 
-func (s *Store) CompletePrepare(ctx context.Context, rootID string) error {
-	_, err := s.db.Exec(ctx, `UPDATE operations SET state='done',lease_until=NULL WHERE root_id=$1 AND kind='prepare' AND state IN ('queued','uncertain')`, rootID)
-	return err
-}
 func (s *Store) Demand(ctx context.Context, rootID string) (bool, error) {
 	var busy bool
 	err := s.db.QueryRow(ctx, `SELECT ((SELECT count(*) FROM operations WHERE root_id=$1 AND state IN ('queued','running','accepted','uncertain')) + (SELECT count(*) FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) > 0) OR (r.state='active' AND r.native_busy) FROM roots r WHERE r.id=$1`, rootID).Scan(&busy)
@@ -448,20 +450,32 @@ func (s *Store) BeginExpiry(ctx context.Context, rootID string) (Root, bool, err
 	}
 	defer tx.Rollback(ctx)
 	var r Root
-	e = tx.QueryRow(ctx, `SELECT id,source,project,COALESCE(directory,''),COALESCE(native_root,''),state,phase,claim_uid,sandbox_uid,generation,idle_since,observed_at FROM roots WHERE id=$1 FOR UPDATE`, rootID).Scan(&r.ID, &r.Source, &r.Project, &r.Directory, &r.NativeRoot, &r.State, &r.Phase, &r.ClaimUID, &r.SandboxUID, &r.Generation, &r.IdleSince, &r.ObservedAt)
+	var abandoned bool
+	e = tx.QueryRow(ctx, `SELECT id,source,project,COALESCE(directory,''),COALESCE(native_root,''),state,phase,claim_uid,sandbox_uid,generation,idle_since,observed_at,
+		phase='failed' OR (phase='preparing' AND created_at <= clock_timestamp()-interval '15 minutes')
+		FROM roots WHERE id=$1 FOR UPDATE`, rootID).
+		Scan(&r.ID, &r.Source, &r.Project, &r.Directory, &r.NativeRoot, &r.State, &r.Phase, &r.ClaimUID, &r.SandboxUID, &r.Generation, &r.IdleSince, &r.ObservedAt, &abandoned)
 	if e != nil {
 		return Root{}, false, e
 	}
 	if r.State == "expired" || r.State == "expiring" {
 		return r, false, nil
 	}
-	var busy bool
-	e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','accepted','uncertain')) OR EXISTS(SELECT 1 FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) OR native_busy FROM roots WHERE id=$1`, rootID).Scan(&busy)
-	if e != nil {
-		return Root{}, false, e
-	}
-	if busy || r.IdleSince == nil || time.Since(*r.IdleSince) < 168*time.Hour {
-		return r, false, nil
+	if abandoned {
+		// A queued prepare is demand, not a reason to keep an unfulfilled reservation forever.
+		if _, e = tx.Exec(ctx, `UPDATE operations SET state='done',lease_until=NULL
+			WHERE root_id=$1 AND kind='prepare' AND state<>'done'`, rootID); e != nil {
+			return Root{}, false, e
+		}
+	} else {
+		if r.IdleSince == nil || time.Since(*r.IdleSince) < 168*time.Hour {
+			return r, false, nil
+		}
+		var busy bool
+		e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','accepted','uncertain')) OR EXISTS(SELECT 1 FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) OR native_busy FROM roots WHERE id=$1`, rootID).Scan(&busy)
+		if e != nil || busy {
+			return r, false, e
+		}
 	}
 	_, e = tx.Exec(ctx, `UPDATE roots SET state='expiring',updated_at=clock_timestamp() WHERE id=$1`, rootID)
 	if e != nil {

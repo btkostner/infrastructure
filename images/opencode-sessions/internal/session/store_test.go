@@ -38,11 +38,7 @@ func testStore(t *testing.T) *Store {
 }
 func prepareTestRoot(t *testing.T, s *Store, root Root) {
 	t.Helper()
-	ctx := context.Background()
-	if _, err := s.db.Exec(ctx, `UPDATE roots SET phase='prepared',directory=$2,native_root=$3 WHERE id=$1`, root.ID, "/work/"+root.ID, "/data/worktrees/"+root.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.CompletePrepare(ctx, root.ID); err != nil {
+	if err := s.BindWorktree(context.Background(), root.ID, "/work/"+root.ID, "/data/worktrees/"+root.ID); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -179,7 +175,7 @@ func TestAdmissionRacesExpiryWithoutCrossingTheFence(t *testing.T) {
 	if _, err = s.db.Exec(ctx, `UPDATE roots SET phase='prepared',directory='/workspace/root',native_root='/data/worktrees/root',idle_since=clock_timestamp()-interval '169 hours' WHERE id=$1`, root.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.CompletePrepare(ctx, root.ID); err != nil {
+	if err = s.BindWorktree(ctx, root.ID, "/workspace/root", "/data/worktrees/root"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.db.Exec(ctx, `UPDATE roots SET idle_since=clock_timestamp()-interval '169 hours' WHERE id=$1`, root.ID); err != nil {
@@ -293,22 +289,70 @@ func TestDeleteIntentRemainsRoutableUntilNativeConfirmation(t *testing.T) {
 	}
 }
 
-func TestWorktreeAdmissionRetryReturnsSameRoot(t *testing.T) {
+func TestWorktreeAdmissionSeparatesHeaderlessRequestsAndReplaysExplicitKeys(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()
-	first, err := s.AdmitWorktree(ctx, "https://example.invalid/source", "project", "request-1")
+	request := WorktreeAdmission{
+		Source: "https://example.invalid/source", Project: "project",
+		From: "/workspace/project", Branch: "main",
+	}
+	stock, err := s.AdmitWorktree(ctx, request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	retry, err := s.AdmitWorktree(ctx, "https://example.invalid/source", "project", "request-1")
-	if err != nil || retry.ID != first.ID {
-		t.Fatalf("retry=%q want %q, err=%v", retry.ID, first.ID, err)
+	stockRetry, err := s.AdmitWorktree(ctx, request)
+	if err != nil || stockRetry.ID == stock.ID {
+		t.Fatalf("headerless retry collapsed into %q: err=%v", stockRetry.ID, err)
 	}
-	other, err := s.AdmitWorktree(ctx, "https://example.invalid/source", "project", "request-2")
-	if err != nil || other.ID == first.ID {
-		t.Fatalf("distinct request=%q, err=%v", other.ID, err)
+	keyed := request
+	keyed.Key = "request-1"
+	first, err := s.AdmitWorktree(ctx, keyed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := s.AdmitWorktree(ctx, keyed)
+	if err != nil || retry.ID != first.ID {
+		t.Fatalf("explicit replay=%q want %q, err=%v", retry.ID, first.ID, err)
+	}
+	keyed.Branch = "release"
+	if _, err = s.AdmitWorktree(ctx, keyed); !errors.Is(err, ErrMutationConflict) {
+		t.Fatalf("explicit key with a different branch returned %v", err)
+	}
+	keyed = request
+	keyed.Key = "request-2"
+	keyed.From = "/another/path"
+	if _, err = s.AdmitWorktree(ctx, keyed); err != nil {
+		t.Fatalf("distinct path was not given its own reservation: %v", err)
+	}
+	keyed.Key = "request-1"
+	if _, err = s.AdmitWorktree(ctx, keyed); !errors.Is(err, ErrMutationConflict) {
+		t.Fatalf("explicit key with a different source path returned %v", err)
+	}
+	branch, err := s.WorktreeBranch(ctx, first.ID)
+	if err != nil || branch != "main" {
+		t.Fatalf("persisted branch=%q err=%v", branch, err)
 	}
 }
+
+func TestAbandonedWorktreeReservationCanExpire(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	root, err := s.AdmitWorktree(ctx, WorktreeAdmission{
+		Source: "https://example.invalid/source", Project: "project",
+		From: "/workspace/project",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(ctx, `UPDATE roots SET created_at=clock_timestamp()-interval '16 minutes' WHERE id=$1`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	expiring, started, err := s.BeginExpiry(ctx, root.ID)
+	if err != nil || !started || expiring.State != "expiring" {
+		t.Fatalf("abandoned reservation expiry: root=%+v started=%t err=%v", expiring, started, err)
+	}
+}
+
 func TestSuspendRequiresFreshNativeIdleEvidence(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()
