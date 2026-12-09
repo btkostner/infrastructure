@@ -108,6 +108,25 @@ spec:
           volumeMounts:
             - name: workspace
               mountPath: /workspace
+            - name: catalog
+              mountPath: /workspace/.local/share
       volumes:
         - name: workspace
           emptyDir: {}
+        - name: catalog
+          persistentVolumeClaim:
+            claimName: opencode-primary-data
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: opencode-primary-data
+spec:
+  volumeMode: Filesystem
+  storageClassName: ceph-safe-block
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi

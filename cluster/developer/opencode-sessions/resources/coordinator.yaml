@@ -33,7 +33,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: coordinator
-          image: ghcr.io/btkostner/opencode-sessions-coordinator:sha-7ec4e24981998a51f37d8bd6c49f37cc2458afb9
+          image: ghcr.io/btkostner/opencode-sessions-coordinator:sha-1d62b92b82a13428c13b3b17c0f24592fe1e1854
           imagePullPolicy: Always
           ports:
             - name: http
