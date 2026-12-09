@@ -82,6 +82,196 @@ func TestFrontPreservesPairingRedirectAndCookie(t *testing.T) {
 		t.Fatalf("pairing response lost redirect/cookie: status=%d headers=%v", w.Code, w.Header())
 	}
 }
+func TestInfoUsesConfiguredOriginAndPreservesFields(t *testing.T) {
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "pilot.example" || r.Header.Get("X-Forwarded-Host") != "pilot.example" || r.Header.Get("X-Forwarded-Proto") != "https" {
+			t.Errorf("front received untrusted origin headers: host=%q headers=%v", r.Host, r.Header)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":"2.4.5","urls":["http://127.0.0.1:4096","http://10.244.5.192:4096"],"other":{"kept":true}}`))
+	}))
+	defer front.Close()
+	h := &Handler{cfg: Config{FrontURL: front.URL, FrontPassword: "secret", PilotURL: "https://pilot.example"}, client: &http.Client{}}
+	r := httptest.NewRequest(http.MethodGet, "https://attacker.example/api/info", nil)
+	r.Host = "attacker.example"
+	r.Header.Set("Authorization", basic("opencode", "secret"))
+	r.Header.Set("X-Forwarded-Host", "attacker.example")
+	r.Header.Set("X-Forwarded-Proto", "http")
+	r.Header.Set("Origin", "https://attacker.example")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	var got map[string]json.RawMessage
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+		t.Fatalf("info response status/body = %d %s", w.Code, w.Body)
+	}
+	var urls []string
+	if json.Unmarshal(got["urls"], &urls) != nil || len(urls) != 1 || urls[0] != "https://pilot.example" {
+		t.Fatalf("advertised URLs = %s", got["urls"])
+	}
+	if string(got["version"]) != `"2.4.5"` || string(got["other"]) != `{"kept":true}` {
+		t.Fatalf("unrelated info fields changed: %s", w.Body)
+	}
+}
+
+func TestInfoPassesThroughUpstreamErrors(t *testing.T) {
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"offline"}`))
+	}))
+	defer front.Close()
+	h := &Handler{cfg: Config{FrontURL: front.URL, FrontPassword: "secret", PilotURL: "https://pilot.example"}, client: &http.Client{}}
+	r := httptest.NewRequest(http.MethodGet, "/api/info", nil)
+	r.Header.Set("Authorization", basic("opencode", "secret"))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable || w.Body.String() != `{"error":"offline"}` {
+		t.Fatalf("upstream error changed: status=%d body=%q", w.Code, w.Body.String())
+	}
+}
+
+func TestUnauthenticatedPTYTicketRequiresExactWebSocketConnect(t *testing.T) {
+	for _, tc := range []struct{ method, path, connection, upgrade string; want bool }{
+		{http.MethodGet, "/api/pty/pty_abc/connect?ticket=one", "Upgrade", "websocket", true},
+		{http.MethodGet, "/api/experimental/persistent-pty/pty_abc/connect?ticket=one", "keep-alive, Upgrade", "websocket", true},
+		{http.MethodGet, "/api/pty/pty_abc?ticket=one", "Upgrade", "websocket", false},
+		{http.MethodGet, "/api/pty/pty_abc/connect-token?ticket=one", "Upgrade", "websocket", false},
+		{http.MethodGet, "/api/pty/pty_abc/connect?ticket=", "Upgrade", "websocket", false},
+		{http.MethodGet, "/api/pty/pty_abc/connect?ticket=one&ticket=two", "Upgrade", "websocket", false},
+		{http.MethodGet, "/api/pty/pty_abc/connect?ticket=one", "keep-alive", "websocket", false},
+		{http.MethodGet, "/api/pty/pty_abc/connect?ticket=one", "Upgrade", "h2c", false},
+		{http.MethodPost, "/api/pty/pty_abc/connect?ticket=one", "Upgrade", "websocket", false},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, nil)
+		r.Header.Set("Connection", tc.connection)
+		r.Header.Set("Upgrade", tc.upgrade)
+		r.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+		r.Header.Set("Sec-WebSocket-Version", "13")
+		if got := isPTYTicketUpgrade(r); got != tc.want {
+			t.Errorf("%s %s upgrade=%t, want %t", tc.method, tc.path, got, tc.want)
+		}
+	}
+	r := httptest.NewRequest(http.MethodGet, "/api/pty/pty_abc/connect?ticket=one", nil)
+	r.Header.Set("Connection", "Upgrade")
+	r.Header.Set("Upgrade", "websocket")
+	r.Header.Set("Sec-WebSocket-Version", "13")
+	if isPTYTicketUpgrade(r) { t.Fatal("WebSocket handshake without key was admitted") }
+	r.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	r.Header.Del("Sec-WebSocket-Version")
+	if isPTYTicketUpgrade(r) { t.Fatal("unsupported WebSocket version was admitted") }
+}
+func TestPTYConnectTokenRequiresTrustedOriginAndExactRoute(t *testing.T) {
+	for _, tc := range []struct{ method, path string; want bool }{
+		{http.MethodPost, "/api/pty/pty_abc/connect-token", true},
+		{http.MethodPost, "/api/experimental/persistent-pty/pty_abc/connect-token", true},
+		{http.MethodGet, "/api/pty/pty_abc/connect-token", false},
+		{http.MethodPost, "/api/pty/pty_abc/connect-token/extra", false},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, nil)
+		if got := isPTYConnectTokenRequest(r); got != tc.want {
+			t.Errorf("%s %s token route=%t, want %t", tc.method, tc.path, got, tc.want)
+		}
+	}
+	for _, tc := range []struct{ host, origin string; want bool }{
+		{"pilot.example", "https://pilot.example", true},
+		{"pilot.example", "", true},
+		{"attacker.example", "https://attacker.example", false},
+		{"pilot.example", "https://pilot.example.attacker.invalid", false},
+		{"pilot.example:443", "https://pilot.example", false},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/api/pty/pty_abc/connect-token", nil)
+		r.Host = tc.host
+		r.Header.Set("Origin", tc.origin)
+		if got := isAllowedPTYOrigin(r, "https://pilot.example"); got != tc.want {
+			t.Errorf("host=%q origin=%q trusted=%t, want %t", tc.host, tc.origin, got, tc.want)
+		}
+	}
+}
+func TestPTYConnectTokenRejectsMissingBrowserProof(t *testing.T) {
+	h := &Handler{cfg: Config{FrontPassword: "secret", PilotURL: "https://pilot.example"}}
+	for _, tc := range []struct{ name, host, origin, ticketHeader string }{
+		{"missing header", "pilot.example", "https://pilot.example", ""},
+		{"hostile origin", "pilot.example", "https://attacker.example", "1"},
+		{"hostile host", "attacker.example", "https://attacker.example", "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/api/pty/pty_abc/connect-token", nil)
+			r.Host = tc.host
+			r.Header.Set("Origin", tc.origin)
+			r.Header.Set("X-OpenCode-Ticket", tc.ticketHeader)
+			r.Header.Set("Authorization", basic("opencode", "secret"))
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden { t.Fatalf("request status = %d, want 403", w.Code) }
+		})
+	}
+}
+
+
+func TestInfoMalformedSuccessDoesNotLeakUpstreamBody(t *testing.T) {
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"urls":["http://10.244.5.192:4096"]`))
+	}))
+	defer front.Close()
+	h := &Handler{cfg: Config{FrontURL: front.URL, FrontPassword: "secret", PilotURL: "https://pilot.example"}, client: &http.Client{}}
+	r := httptest.NewRequest(http.MethodGet, "/api/info", nil)
+	r.Header.Set("Authorization", basic("opencode", "secret"))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusBadGateway || strings.Contains(w.Body.String(), "10.244.5.192") {
+		t.Fatalf("malformed upstream info was exposed: status=%d body=%q", w.Code, w.Body.String())
+	}
+}
+func TestParkedSessionDetailUsesDurableProjectionWithoutWaking(t *testing.T) {
+	dsn := os.Getenv("OPENCODE_TEST_DATABASE_URL")
+	if dsn == "" { t.Skip("OPENCODE_TEST_DATABASE_URL is not set") }
+	ctx := context.Background()
+	admin, err := pgxpool.New(ctx, dsn)
+	if err != nil { t.Fatal(err) }
+	const schema = "gateway_parked_session_test"
+	if _, err = admin.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE; CREATE SCHEMA `+schema); err != nil {
+		admin.Close()
+		t.Fatal(err)
+	}
+	config, err := pgxpool.ParseConfig(dsn)
+	if err != nil { admin.Close(); t.Fatal(err) }
+	config.ConnConfig.RuntimeParams["search_path"] = schema
+	db, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil { admin.Close(); t.Fatal(err) }
+	t.Cleanup(func() {
+		db.Close()
+		_, _ = admin.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
+		admin.Close()
+	})
+	store := session.New(db)
+	if err = store.Migrate(ctx, migrations.Initial); err != nil { t.Fatal(err) }
+	root, err := store.Admit(ctx, "https://example.invalid/source", "project")
+	if err != nil { t.Fatal(err) }
+	const sessionID = "ses_parked"
+	const projection = `{"data":{"id":"ses_parked","title":"stored session"}}`
+	if _, err = db.Exec(ctx, `INSERT INTO sessions(id,root_id,state,projection) VALUES ($1,$2,'ready',$3)`, sessionID, root.ID, projection); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(ctx, `UPDATE roots SET state='parked' WHERE id=$1`, root.ID); err != nil { t.Fatal(err) }
+	h := &Handler{store: store, cfg: Config{FrontPassword: "secret"}}
+	r := httptest.NewRequest(http.MethodGet, "/api/session/"+sessionID, nil)
+	r.Header.Set("Authorization", basic("opencode", "secret"))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	var got struct {
+		Data struct {
+			ID    string `json:"id"`
+			Title string `json:"title"`
+		} `json:"data"`
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Data.ID != sessionID || got.Data.Title != "stored session" {
+		t.Fatalf("parked session response = %d %s", w.Code, w.Body)
+	}
+	current, err := store.Root(ctx, root.ID)
+	if err != nil || current.State != "parked" { t.Fatalf("detail request woke parked root: state=%q err=%v", current.State, err) }
+}
+
+
+
 
 func TestWorkerProxyReplacesCredentialsAndRemovesCookie(t *testing.T) {
 	var got http.Header
@@ -97,11 +287,32 @@ func TestWorkerProxyReplacesCredentialsAndRemovesCookie(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "http://pilot.example/api/info?auth_token=browser", nil)
 	r.Header.Set("Authorization", basic("opencode", "browser"))
 	r.Header.Set("Cookie", "session=browser")
+	r.Header.Set(worker.TrustedHostHeader, "attacker.example")
 	w := httptest.NewRecorder()
 	h.proxyTo(w, r, target, "root-id", "generation-1")
 	if w.Code != http.StatusNoContent { t.Fatalf("proxy status=%d", w.Code) }
 	if got.Get("Authorization") != basic(worker.Username, worker.Secret("master", "root-id")) { t.Fatalf("worker Authorization=%q", got.Get("Authorization")) }
-	if got.Get("Cookie") != "" || got.Get(worker.GenerationHeader) != "generation-1" { t.Fatalf("unsafe worker headers: %v", got) }
+	if got.Get("Cookie") != "" || got.Get(worker.GenerationHeader) != "generation-1" || got.Get(worker.TrustedHostHeader) != "" { t.Fatalf("unsafe worker headers: %v", got) }
+}
+func TestGatewayForwardsConfiguredPTYHostInsteadOfClientHeader(t *testing.T) {
+	var gotHost, gotOrigin, gotTrusted string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost, gotOrigin, gotTrusted = r.Host, r.Header.Get("Origin"), r.Header.Get(worker.TrustedHostHeader)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	target, err := url.Parse(upstream.URL)
+	if err != nil { t.Fatal(err) }
+	h := &Handler{cfg: Config{WorkerMaster: "master", PilotURL: "https://pilot.example"}}
+	r := httptest.NewRequest(http.MethodGet, "https://pilot.example/api/pty/pty_abc/connect?ticket=real", nil)
+	r.Host = "pilot.example"
+	r.Header.Set("Origin", "https://pilot.example")
+	r.Header.Set(worker.TrustedHostHeader, "attacker.example")
+	w := httptest.NewRecorder()
+	h.proxyTo(w, trustedNativeRequest(r, h.cfg.PilotURL), target, "root-id", "generation-1")
+	if w.Code != http.StatusNoContent || gotHost != target.Host || gotOrigin != "https://pilot.example" || gotTrusted != "pilot.example" {
+		t.Fatalf("terminal proxy host/origin = %q/%q trusted=%q status=%d", gotHost, gotOrigin, gotTrusted, w.Code)
+	}
 }
 
 func TestStockWorktreePayloadAndBranchValidation(t *testing.T) {

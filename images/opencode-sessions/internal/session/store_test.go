@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/btkostner/infrastructure/images/opencode-sessions/migrations"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -25,7 +26,7 @@ func testStore(t *testing.T) *Store {
 	}
 	t.Cleanup(db.Close)
 	s := New(db)
-	if err = s.Migrate(ctx, `DROP TABLE IF EXISTS resources,leases,operations,root_heads,sessions,roots CASCADE`); err != nil {
+	if err = s.Migrate(ctx, `DROP TABLE IF EXISTS notification_registry CASCADE; DROP TABLE IF EXISTS resources,leases,operations,root_heads,sessions,roots CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.Migrate(ctx, migrations.Initial); err != nil {
@@ -36,6 +37,42 @@ func testStore(t *testing.T) *Store {
 	}
 	return s
 }
+func TestSessionDetailProjectionFindsOnlyReadyOwnedSessions(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	root, err := s.Admit(ctx, "https://example.invalid/source", "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sessionID = "ses_projection"
+	const projection = `{"data":{"id":"ses_projection","title":"stored session"}}`
+	if _, err = s.db.Exec(ctx, `INSERT INTO sessions(id,root_id,state,projection) VALUES ($1,$2,'ready',$3)`, sessionID, root.ID, projection); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(ctx, `UPDATE roots SET state='parked' WHERE id=$1`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.SessionDetailProjection(ctx, root.ID, sessionID)
+	var detail struct {
+		Data struct {
+			ID    string `json:"id"`
+			Title string `json:"title"`
+		} `json:"data"`
+	}
+	if err != nil || json.Unmarshal(got, &detail) != nil || detail.Data.ID != sessionID || detail.Data.Title != "stored session" {
+		t.Fatalf("parked session projection = %s, %v", got, err)
+	}
+	if got, err = s.SessionDetailProjection(ctx, "another-root", sessionID); err != nil || len(got) != 0 {
+		t.Fatalf("foreign session projection = %s, %v", got, err)
+	}
+	if _, err = s.db.Exec(ctx, `UPDATE roots SET state='expiring' WHERE id=$1`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = s.SessionDetailProjection(ctx, root.ID, sessionID); err != nil || len(got) != 0 {
+		t.Fatalf("expiring session projection = %s, %v", got, err)
+	}
+}
+
 func prepareTestRoot(t *testing.T, s *Store, root Root) {
 	t.Helper()
 	if err := s.BindWorktree(context.Background(), root.ID, "/work/"+root.ID, "/data/worktrees/"+root.ID); err != nil {
@@ -172,13 +209,13 @@ func TestAdmissionRacesExpiryWithoutCrossingTheFence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.db.Exec(ctx, `UPDATE roots SET phase='prepared',directory='/workspace/root',native_root='/data/worktrees/root',idle_since=clock_timestamp()-interval '169 hours' WHERE id=$1`, root.ID); err != nil {
+	if _, err = s.db.Exec(ctx, `UPDATE roots SET phase='prepared',directory='/workspace/root',native_root='/data/worktrees/root' WHERE id=$1`, root.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.BindWorktree(ctx, root.ID, "/workspace/root", "/data/worktrees/root"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.db.Exec(ctx, `UPDATE roots SET idle_since=clock_timestamp()-interval '169 hours' WHERE id=$1`, root.ID); err != nil {
+	if _, err = s.db.Exec(ctx, `UPDATE roots SET idle_since=clock_timestamp()-interval '169 hours',observed_at=clock_timestamp() WHERE id=$1`, root.ID); err != nil {
 		t.Fatal(err)
 	}
 	start := make(chan struct{})
@@ -455,13 +492,145 @@ func TestSuspendRequiresFreshNativeIdleEvidence(t *testing.T) {
 	if _, err = s.db.Exec(ctx, `UPDATE roots SET idle_since=clock_timestamp()-interval '3 minutes',observed_at=clock_timestamp()-interval '31 seconds' WHERE id=$1`, root.ID); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := s.BeginSuspend(ctx, root.ID); err != nil || ok {
+	if ok, err := s.BeginSuspend(ctx, root.ID, 2*time.Minute); err != nil || ok {
 		t.Fatalf("stale observation suspended root: ok=%t err=%v", ok, err)
 	}
 	if _, err = s.db.Exec(ctx, `UPDATE roots SET observed_at=clock_timestamp() WHERE id=$1`, root.ID); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := s.BeginSuspend(ctx, root.ID); err != nil || !ok {
+	if ok, err := s.BeginSuspend(ctx, root.ID, 30*time.Minute); err != nil || ok {
+		t.Fatalf("production grace suspended after only 3 minutes: ok=%t err=%v", ok, err)
+	}
+	if ok, err := s.BeginSuspend(ctx, root.ID, 2*time.Minute); err != nil || !ok {
 		t.Fatalf("fresh idle observation failed to suspend: ok=%t err=%v", ok, err)
+	}
+}
+
+func TestExpiryRequiresSevenDaysOfContinuousIdle(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	root, err := s.Admit(ctx, "https://example.invalid/source", "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareTestRoot(t, s, root)
+
+	setIdle := func(idleSeconds, observationAgeSeconds int) {
+		t.Helper()
+		if _, err := s.db.Exec(ctx, `UPDATE roots SET idle_since=clock_timestamp()-$2*interval '1 second',
+			observed_at=clock_timestamp()-$3*interval '1 second' WHERE id=$1`, root.ID, idleSeconds, observationAgeSeconds); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkExpiry := func(want bool) {
+		t.Helper()
+		current, started, err := s.BeginExpiry(ctx, root.ID)
+		if err != nil || started != want || (current.State == "expiring") != want {
+			t.Fatalf("expiry = %s, %t, %v; want start=%t", current.State, started, err, want)
+		}
+	}
+
+	setIdle(7*24*60*60-60, 0)
+	checkExpiry(false)
+	setIdle(7*24*60*60, 60)
+	checkExpiry(false) // A stale active worker observation does not authorize deletion.
+
+	if _, err := s.db.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,state) VALUES('accepted-prompt',$1,'prompt','session','accepted')`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if active, err := s.Demand(ctx, root.ID); err != nil || !active {
+		t.Fatalf("accepted native prompt demand = %t, %v; want active", active, err)
+	}
+	if ok, err := s.BeginSuspend(ctx, root.ID, 30*time.Minute); err != nil || ok {
+		t.Fatalf("accepted native prompt was suspended: ok=%t err=%v", ok, err)
+	}
+	setIdle(7*24*60*60, 0)
+	checkExpiry(false) // An accepted native prompt remains demand until its result is observed.
+	if _, err := s.db.Exec(ctx, `DELETE FROM operations WHERE id='accepted-prompt'`); err != nil {
+		t.Fatal(err)
+	}
+	version, err := s.ActivityVersion(ctx, root.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordActivity(ctx, root.ID, "", version, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordActivity(ctx, root.ID, "", version, false); err != nil {
+		t.Fatal(err)
+	}
+	checkExpiry(false) // A new idle sample after activity must start a new seven-day window.
+
+	setIdle(7*24*60*60, 0)
+	if ok, err := s.BeginSuspend(ctx, root.ID, 30*time.Minute); err != nil || !ok {
+		t.Fatalf("suspend after seven days = %t, %v", ok, err)
+	}
+	if err := s.EndSuspend(ctx, root.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(ctx, `UPDATE roots SET observed_at=clock_timestamp()-interval '1 minute' WHERE id=$1`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	checkExpiry(true) // A parked worker does not need new native observations.
+}
+
+func TestFinishExpiryPurgesSessionDataAndKeepsIDFences(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	root, err := s.Admit(ctx, "https://private.example/source", "private-project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(ctx, `UPDATE roots SET state='active',phase='prepared',directory='/private/source',native_root='/private/source/.worktree',claim_uid='private-claim',sandbox_uid='private-sandbox',generation='private-generation' WHERE id=$1`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(ctx, `INSERT INTO sessions(id,root_id,state,projection) VALUES('private-session',$1,'ready','{"secret":"private"}')`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(ctx, `INSERT INTO root_heads(root_id,session_id,state) VALUES($1,'private-session','ready')`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.RememberResource(ctx, "worker", "private-worker", root.ID, "private-generation"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Enqueue(ctx, root.ID, "prompt", "private-session", []byte(`{"secret":"private payload"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(ctx, `INSERT INTO leases(id,root_id,until_at,activity) VALUES('private-lease',$1,clock_timestamp()+interval '1 hour',true)`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(ctx, `UPDATE roots SET state='expiring' WHERE id=$1`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.FinishExpiry(ctx, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.FinishExpiry(ctx, root.ID); err == nil {
+		t.Fatal("expiry cleanup crossed a completed fence")
+	}
+	var state, source, project, directory, nativeRoot, claimUID, sandboxUID, generation string
+	if err = s.db.QueryRow(ctx, `SELECT state,source,project,COALESCE(directory,''),COALESCE(native_root,''),claim_uid,sandbox_uid,generation FROM roots WHERE id=$1`, root.ID).
+		Scan(&state, &source, &project, &directory, &nativeRoot, &claimUID, &sandboxUID, &generation); err != nil {
+		t.Fatal(err)
+	}
+	if state != "expired" || source != "" || project != "" || directory != "" || nativeRoot != "" || claimUID != "" || sandboxUID != "" || generation != "" {
+		t.Fatalf("expired root retained private metadata: %q %q %q %q %q %q %q %q", state, source, project, directory, nativeRoot, claimUID, sandboxUID, generation)
+	}
+	var sessions, heads, resources, leases, operations, projections int
+	if err = s.db.QueryRow(ctx, `SELECT (SELECT count(*) FROM sessions WHERE root_id=$1),
+		(SELECT count(*) FROM root_heads WHERE root_id=$1),(SELECT count(*) FROM resources WHERE root_id=$1),
+		(SELECT count(*) FROM leases WHERE root_id=$1),(SELECT count(*) FROM operations WHERE root_id=$1),
+		(SELECT count(*) FROM sessions WHERE root_id=$1 AND projection IS NOT NULL)`, root.ID).
+		Scan(&sessions, &heads, &resources, &leases, &operations, &projections); err != nil {
+		t.Fatal(err)
+	}
+	if sessions != 1 || heads != 0 || resources != 0 || leases != 0 || operations != 0 || projections != 0 {
+		t.Fatalf("expired root cleanup: sessions=%d heads=%d resources=%d leases=%d operations=%d projections=%d", sessions, heads, resources, leases, operations, projections)
+	}
+	if _, err = s.db.Exec(ctx, `INSERT INTO sessions(id,root_id,state) VALUES('private-session',$1,'ready')`, root.ID); err == nil {
+		t.Fatal("expired session ID was reusable")
+	}
+	if err = s.FinishExpiry(ctx, root.ID); err == nil {
+		t.Fatal("expiry cleanup crossed a completed fence")
 	}
 }

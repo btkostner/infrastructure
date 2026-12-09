@@ -31,7 +31,9 @@ type Handler struct {
 	cfg Config
 	client *http.Client
 	sources map[string]string
+	notifications *notificationGateway
 }
+
 
 func New(store *session.Store, b *platform.Bridge, c Config) *Handler {
 	var sources map[string]string
@@ -43,6 +45,8 @@ func New(store *session.Store, b *platform.Bridge, c Config) *Handler {
 const pollInterval = 250 * time.Millisecond
 var resourceID = regexp.MustCompile(`^/api/(?:experimental/)?(blob|pty|persistent-pty|shell)/([^/]+)`)
 var sessionPath = regexp.MustCompile(`^/api/(?:experimental/)?session/([^/]+)`)
+var ptyConnectPath = regexp.MustCompile(`^/api/(?:pty|experimental/persistent-pty)/[A-Za-z0-9_-]+/connect$`)
+var ptyConnectTokenPath = regexp.MustCompile(`^/api/(?:pty|experimental/persistent-pty)/[A-Za-z0-9_-]+/connect-token$`)
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/healthz" { w.WriteHeader(http.StatusNoContent); return }
@@ -53,11 +57,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !validRoutePath(r.URL) { http.Error(w, "invalid route path", http.StatusBadRequest); return }
 	if isPairingRedemption(r) { h.front(w, r, "", true); return }
-	if !h.authorized(r) && !hasPTYTicket(r) { unauthorized(w, r); return }
-	h.route(w, r)
+	ticketOnly := !h.authorized(r)
+	if ticketOnly && !isPTYTicketUpgrade(r) { unauthorized(w, r); return }
+	if isPTYTerminalRequest(r) && !isAllowedPTYOrigin(r, h.cfg.PilotURL) {
+		http.Error(w, "invalid PTY origin", http.StatusForbidden)
+		return
+	}
+	if isPTYConnectTokenRequest(r) && r.Header.Get("X-OpenCode-Ticket") != "1" {
+		http.Error(w, "invalid PTY connect token request", http.StatusForbidden)
+		return
+	}
+	if !ticketOnly && h.isNotificationPairing(r) {
+		h.handleNotificationPairing(w, r)
+		return
+	}
+
+	h.route(w, r, ticketOnly)
 }
 
-func (h *Handler) route(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) route(w http.ResponseWriter, r *http.Request, ticketOnly bool) {
 	if r.URL.Path == "/api/session/active" && r.Method == http.MethodGet { h.listActive(w, r); return }
 	if r.URL.Path == "/api/event" { if r.Method == http.MethodGet { h.events(w, r) } else { http.Error(w, "event stream is read-only", http.StatusMethodNotAllowed) }; return }
 	if r.URL.Path == "/api/worktree" {
@@ -65,6 +83,7 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet { http.Error(w, "unsupported worktree operation", http.StatusNotImplemented); return }
 	}
 	if r.URL.Path == "/api/session" && r.Method != http.MethodGet && r.Method != http.MethodPost { http.Error(w, "unsupported session collection operation", http.StatusNotImplemented); return }
+	if !ticketOnly && isInfoRequest(r) { h.front(w, r, "", false); return }
 	directory, err := directoryOf(r)
 	if err != nil { http.Error(w, err.Error(), http.StatusBadRequest); return }
 	m := sessionPath.FindStringSubmatch(r.URL.Path)
@@ -81,13 +100,20 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request) {
 	if directory != "" {
 		byDirectory, e := h.store.ResolveDirectory(r.Context(), directory)
 		if e != nil { // The configured seed is a front-only, read-only location.
-			if directory == h.seedDirectory() && owner.ID == "" && isReadOnlyMethod(r.Method) { h.front(w, r, directory, false); return }
+			if !ticketOnly && directory == h.seedDirectory() && owner.ID == "" && isReadOnlyMethod(r.Method) { h.front(w, r, directory, false); return }
 			http.Error(w, "unknown directory", http.StatusNotFound); return
 		}
 		if owner.ID != "" && owner.ID != byDirectory.ID { http.Error(w, "session and directory conflict", http.StatusConflict); return }
 		owner = byDirectory
 	}
-	if r.URL.Path == "/api/session" && r.Method == http.MethodGet { h.listSessions(w, r, owner.ID); return }
+	if len(m) > 1 && r.Method == http.MethodGet && r.URL.Path == "/api/session/"+m[1] && owner.State == "parked" {
+		projection, err := h.store.SessionDetailProjection(r.Context(), owner.ID, m[1])
+		if err != nil { http.Error(w, "session projection unavailable", http.StatusServiceUnavailable); return }
+		if len(projection) == 0 { http.Error(w, "unknown session", http.StatusNotFound); return }
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(projection)
+		return
+	}
 	if r.URL.Path == "/api/session/active" && r.Method == http.MethodGet && owner.ID == "" { h.listActive(w, r); return }
 	if r.URL.Path == "/api/worktree" && r.Method == http.MethodGet && owner.ID == "" { h.worktrees(w, r); return }
 	if r.URL.Path == "/api/session" && r.Method == http.MethodPost { h.createSession(w, r, directory); return }
@@ -102,6 +128,21 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.front(w, r, "", false)
+		return
+	}
+	if isPTYConnectTokenRequest(r) {
+		ip, generation, err := h.waitReadyWorker(r.Context(), owner.ID)
+		if err != nil { http.Error(w, "owned worker was not durably adopted before the request deadline", http.StatusServiceUnavailable); return }
+		if resourceGeneration != "" && resourceGeneration != generation {
+			http.Error(w, "resource generation fenced", http.StatusConflict)
+			return
+		}
+		current, err := h.store.Root(r.Context(), owner.ID)
+		if err != nil || current.Generation == "" || generation != current.Generation {
+			http.Error(w, "worker generation is not durably adopted", http.StatusServiceUnavailable)
+			return
+		}
+		h.proxy(w, trustedNativeRequest(r, h.cfg.PilotURL), ip, current.ID, current.Generation)
 		return
 	}
 	var mutation *session.Operation
@@ -124,7 +165,12 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request) {
 			if key == "" { key = nativeID }
 		}
 		if strings.HasSuffix(r.URL.Path, "/fork") { kind = "fork" }
-		op, e := h.store.EnqueueMutation(r.Context(), owner.ID, session.Mutation{Key:key, Kind:kind, Subject:subject, NativeID:nativeID, Method:r.Method, Path:r.URL.RequestURI(), ContentType:r.Header.Get("Content-Type"), Body:body})
+		notificationCallback := ""
+		if kind == "prompt" && r.Method == http.MethodPost && r.URL.Path == "/api/session/"+subject+"/prompt" {
+			body, notificationCallback, e = h.preparePromptNotification(body)
+			if e != nil { http.Error(w, "invalid notification metadata", http.StatusBadRequest); return }
+		}
+		op, e := h.store.EnqueueMutation(r.Context(), owner.ID, session.Mutation{Key:key, Kind:kind, Subject:subject, NativeID:nativeID, Method:r.Method, Path:r.URL.RequestURI(), ContentType:r.Header.Get("Content-Type"), Body:body, NotificationCallback:notificationCallback})
 		if e != nil { http.Error(w, e.Error(), http.StatusConflict); return }
 		mutation = &op
 	}
@@ -164,8 +210,11 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request) {
 		if len(op.Result) > 0 { _, _ = w.Write(op.Result) }
 		return
 	}
-	request := withLocation(r, directory)
-	h.proxy(w, request, ip, current.ID, current.Generation)
+	if ticketOnly {
+		h.proxy(w, trustedNativeRequest(r, h.cfg.PilotURL), ip, current.ID, current.Generation)
+		return
+	}
+	h.proxy(w, withLocation(r, directory), ip, current.ID, current.Generation)
 }
 
 func (h *Handler) PrepareWorktree(ctx context.Context, root session.Root) error {
@@ -337,13 +386,7 @@ func (h *Handler) ReconcileWork(ctx context.Context, root session.Root) error {
 		if op.State == "uncertain" { continue }
 		if op.State == "accepted" {
 			if op.Kind == "prompt" {
-				resp, e := h.native(ctx, ip, http.MethodGet, "/api/session/"+url.PathEscape(op.Subject)+"/message/"+url.PathEscape(op.NativeID), nil, root.ID, generation, password)
-				if e != nil { continue }
-				io.Copy(io.Discard, resp.Body)
-				resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					if err = h.store.SettleAcceptedPrompt(ctx, root.ID, op.NativeID); err != nil { return err }
-				}
+				if err = h.reconcileAcceptedPrompt(ctx, root, ip, generation, password, op); err != nil { return err }
 			}
 			continue
 		}
@@ -537,11 +580,36 @@ func (h *Handler) front(w http.ResponseWriter, r *http.Request, directory string
 	target := h.cfg.FrontURL + r.URL.RequestURI()
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body); if err != nil { http.Error(w, err.Error(), 400); return }
 	host, err := originHost(h.cfg.PilotURL); if err != nil { http.Error(w, err.Error(), 500); return }
-	req.Header = r.Header.Clone(); req.Host = host; req.Header.Set("X-Forwarded-Host", host); req.Header.Set("X-Forwarded-Proto", "https"); req.Header.Set("Authorization", basic("opencode", h.cfg.FrontPassword)); req.Header.Del("X-OpenCode-Directory")
+	req.Header = r.Header.Clone(); req.Host = host; req.Header.Set("X-Forwarded-Host", host); req.Header.Set("X-Forwarded-Proto", "https"); req.Header.Set("Authorization", basic("opencode", h.cfg.FrontPassword)); req.Header.Del("X-OpenCode-Directory"); req.Header.Del(worker.TrustedHostHeader)
 	if !pairing { req.Header.Del("Cookie") }
+	if isInfoRequest(r) { req.Header.Del("Accept-Encoding") }
 	if directory != "" { q := req.URL.Query(); q.Set("location[directory]", directory); q.Del("directory"); req.URL.RawQuery = q.Encode() }
-	resp, err := h.client.Do(req); if err != nil { http.Error(w, err.Error(), 502); return }; defer resp.Body.Close(); copyResponse(w, resp)
+	resp, err := h.client.Do(req); if err != nil { http.Error(w, err.Error(), 502); return }; defer resp.Body.Close()
+	if isInfoRequest(r) && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if err := rewriteInfoResponse(w, resp, h.cfg.PilotURL); err != nil {
+			http.Error(w, "invalid upstream info response", http.StatusBadGateway)
+		}
+		return
+	}
+	copyResponse(w, resp)
 }
+func rewriteInfoResponse(w http.ResponseWriter, resp *http.Response, origin string) error {
+	body, err := io.ReadAll(resp.Body)
+	if err != nil { return err }
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil || fields == nil { return errors.New("invalid info JSON object") }
+	fields["urls"], _ = json.Marshal([]string{origin})
+	body, err = json.Marshal(fields)
+	if err != nil { return err }
+	for key, values := range resp.Header {
+		if strings.EqualFold(key, "Content-Length") || strings.EqualFold(key, "Content-Encoding") { continue }
+		for _, value := range values { w.Header().Add(key, value) }
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, err = w.Write(body)
+	return err
+}
+
 func (h *Handler) proxy(w http.ResponseWriter, r *http.Request, ip, rootID, generation string) {
 	target := &url.URL{Scheme: "http", Host: net.JoinHostPort(ip, worker.Port)}
 	h.proxyTo(w, r, target, rootID, generation)
@@ -557,6 +625,12 @@ func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, target *url.UR
 			req.Out.Header.Del("Cookie")
 			req.Out.Header.Del("X-OpenCode-Directory")
 			req.Out.Header.Del("X-Forwarded-Authorization")
+			req.Out.Header.Del(worker.TrustedHostHeader)
+			if isPTYTerminalRequest(req.In) && isAllowedPTYOrigin(req.In, h.cfg.PilotURL) {
+				if host, err := originHost(h.cfg.PilotURL); err == nil {
+					req.Out.Header.Set(worker.TrustedHostHeader, host)
+				}
+			}
 			req.Out.Header.Set("Authorization", basic(worker.Username, worker.Secret(h.cfg.WorkerMaster, rootID)))
 			req.Out.Header.Set(worker.GenerationHeader, generation)
 			req.Out.Header.Set("X-OpenCode-Root", rootID)
@@ -718,7 +792,45 @@ func shouldWakeWorker(method string) bool { return !isReadOnlyMethod(method) }
 func unauthorized(w http.ResponseWriter, r *http.Request) { w.Header().Set("Content-Type", "application/json"); if r.Header.Get("Sec-Fetch-Mode") == "" || r.Header.Get("Sec-Fetch-Mode") == "navigate" { w.Header().Set("WWW-Authenticate", `Basic realm="Secure Area"`) }; w.WriteHeader(401); _, _ = io.WriteString(w, `{"_tag":"UnauthorizedError","message":"Authentication required"}`) }
 func isPairingRedemption(r *http.Request) bool { return r.Method == http.MethodGet && regexp.MustCompile(`^/auth/connect/[^/]+$`).MatchString(r.URL.Path) }
 func validRoutePath(u *url.URL) bool { _, err := url.ParseQuery(u.RawQuery); return err == nil && !strings.Contains(u.Path, "\\") }
-func hasPTYTicket(r *http.Request) bool { return r.Method == http.MethodGet && (strings.HasPrefix(r.URL.Path, "/api/pty/") || strings.HasPrefix(r.URL.Path, "/api/experimental/persistent-pty/")) && r.URL.Query().Get("ticket") != "" }
+func isInfoRequest(r *http.Request) bool { return r.Method == http.MethodGet && r.URL.Path == "/api/info" }
+func isPTYTerminalRequest(r *http.Request) bool {
+	return r != nil && (r.Method == http.MethodGet && ptyConnectPath.MatchString(r.URL.Path) || isPTYConnectTokenRequest(r))
+}
+func isPTYConnectTokenRequest(r *http.Request) bool {
+	return r.Method == http.MethodPost && ptyConnectTokenPath.MatchString(r.URL.Path)
+}
+func isAllowedPTYOrigin(r *http.Request, canonicalOrigin string) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" { return true }
+	originURL, err := url.Parse(origin)
+	canonical, canonicalErr := url.Parse(canonicalOrigin)
+	return err == nil && canonicalErr == nil && originURL.Scheme == "https" && originURL.Host == r.Host && r.Host == canonical.Host &&
+		originURL.User == nil && originURL.Path == "" && originURL.RawQuery == "" && originURL.Fragment == ""
+}
+func trustedNativeRequest(r *http.Request, canonicalOrigin string) *http.Request {
+	request := r.Clone(r.Context())
+	request.Header = r.Header.Clone()
+	request.Header.Del(worker.TrustedHostHeader)
+	if request.Header.Get("Origin") != "" { request.Header.Set("Origin", canonicalOrigin) }
+	return request
+}
+
+func isPTYTicketUpgrade(r *http.Request) bool {
+	if r.Method != http.MethodGet || !ptyConnectPath.MatchString(r.URL.Path) || !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return false
+	}
+	hasUpgrade := false
+	for _, value := range r.Header.Values("Connection") {
+		for _, token := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "upgrade") { hasUpgrade = true }
+		}
+	}
+	tickets, ok := r.URL.Query()["ticket"]
+	keys := r.Header.Values("Sec-WebSocket-Key")
+	decodedKey, keyErr := base64.StdEncoding.DecodeString(r.Header.Get("Sec-WebSocket-Key"))
+	return hasUpgrade && ok && len(tickets) == 1 && tickets[0] != "" &&
+		len(keys) == 1 && keyErr == nil && len(decodedKey) == 16 && r.Header.Get("Sec-WebSocket-Version") == "13"
+}
 func resourcePath(p string) bool { return strings.HasPrefix(p, "/api/experimental/fs/") || strings.HasPrefix(p, "/api/experimental/vcs/") || strings.HasPrefix(p, "/api/fs/") || strings.HasPrefix(p, "/api/vcs/") }
 func isWorkerOnlyRoute(p string) bool { return strings.HasPrefix(p, "/api/pty/") || strings.HasPrefix(p, "/api/experimental/persistent-pty/") || strings.HasPrefix(p, "/api/shell") || strings.HasPrefix(p, "/api/permission/request") || strings.HasPrefix(p, "/api/experimental/blob") }
 func resourceKind(s string) string { if s == "blob" { return "blob" }; if s == "persistent-pty" { return "persistent-pty" }; if s == "shell" { return "shell" }; return "pty" }

@@ -33,11 +33,12 @@ type Bridge struct {
 	namespace, pool string
 	sessions        *session.Store
 	workerPassword  string
+	idleGrace       time.Duration
 	httpClient      *http.Client
 }
 
-func NewBridge(c dynamic.Interface, store *session.Store, namespace, pool, password string) *Bridge {
-	return &Bridge{client: c, namespace: namespace, pool: pool, sessions: store, workerPassword: password, httpClient: &http.Client{}}
+func NewBridge(c dynamic.Interface, store *session.Store, namespace, pool, password string, idleGrace time.Duration) *Bridge {
+	return &Bridge{client: c, namespace: namespace, pool: pool, sessions: store, workerPassword: password, idleGrace: idleGrace, httpClient: &http.Client{}}
 }
 
 func objectName(root string) string { return "oc-" + root[:24] }
@@ -50,14 +51,14 @@ func scaleTargetObject(name, namespace, selector string) map[string]any {
 	}
 }
 
-func scaledObjectObject(name, namespace string) map[string]any {
+func scaledObjectObject(name, namespace string, idleGrace time.Duration) map[string]any {
 	return map[string]any{
 		"apiVersion": "keda.sh/v1alpha1",
 		"kind":       "ScaledObject",
 		"metadata":   map[string]any{"name": name, "namespace": namespace},
 		"spec": map[string]any{
 			"pollingInterval": 5,
-			"cooldownPeriod":  120,
+			"cooldownPeriod":  int64(idleGrace / time.Second),
 			"maxReplicaCount": 1,
 			"scaleTargetRef":  map[string]any{"apiVersion": "sessions.btkostner.network/v1alpha1", "kind": "SessionScale", "name": name},
 			"triggers":        []any{map[string]any{"type": "external", "metadata": map[string]string{"scalerAddress": "opencode-coordinator.developer:9090", "scalerIndex": "0", "metricName": "opencode_durable_demand"}}},
@@ -101,7 +102,7 @@ func (b *Bridge) EnsureScaleTarget(ctx context.Context, r session.Root) error {
 			return err
 		}
 	}
-	scaledObject := scaledObjectObject(name, b.namespace)
+	scaledObject := scaledObjectObject(name, b.namespace, b.idleGrace)
 	raw, _ := json.Marshal(scaledObject)
 	force := true
 	_, err = b.client.Resource(scaledObjectGVR).Namespace(b.namespace).Patch(ctx, name, types.ApplyPatchType, raw, metav1.PatchOptions{FieldManager: "opencode-coordinator", Force: &force})
@@ -362,7 +363,6 @@ func (b *Bridge) SetClaimMode(ctx context.Context, r session.Root, mode string) 
 	return err
 }
 
-
 func podReady(pod map[string]any) bool {
 	conditions, _, _ := unstructured.NestedSlice(pod, "status", "conditions")
 	for _, item := range conditions {
@@ -374,29 +374,49 @@ func podReady(pod map[string]any) bool {
 	return false
 }
 
-func (b *Bridge) DeleteClaim(ctx context.Context, r session.Root) error {
-	if r.ClaimUID == "" {
-		return nil
-	}
+// DeleteClaim reports completion only once the API confirms the claim is absent.
+func (b *Bridge) DeleteClaim(ctx context.Context, r session.Root) (bool, error) {
+	claims := b.client.Resource(claimGVR).Namespace(b.namespace)
 	name := objectName(r.ID)
-	claim, err := b.client.Resource(claimGVR).Namespace(b.namespace).Get(ctx, name, metav1.GetOptions{})
+	claim, err := claims.Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return nil
+		return true, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	uid := types.UID(r.ClaimUID)
-	if string(claim.GetUID()) != r.ClaimUID {
-		return errors.New("claim incarnation changed")
+	uid := claim.GetUID()
+	if r.ClaimUID != "" {
+		if uid != types.UID(r.ClaimUID) {
+			return false, errors.New("claim incarnation changed")
+		}
+	} else if !claimHasRootID(claim, r.ID) {
+		// The coordinator can crash after applying the claim but before recording
+		// its UID. A name prefix alone is not sufficient evidence of ownership.
+		return false, errors.New("unrecorded claim does not identify this root")
+	}
+	if claim.GetDeletionTimestamp() != nil {
+		return false, nil
 	}
 	version := claim.GetResourceVersion()
 	foreground := metav1.DeletePropagationForeground
 	options := metav1.DeleteOptions{PropagationPolicy: &foreground, Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &version}}
-	if err = b.client.Resource(claimGVR).Namespace(b.namespace).Delete(ctx, name, options); err != nil && !apierrors.IsNotFound(err) {
-		return err
+	if err = claims.Delete(ctx, name, options); err != nil && !apierrors.IsNotFound(err) {
+		return false, err
 	}
-	return errors.New("claim cleanup is pending")
+	return false, nil
+}
+
+func claimHasRootID(claim *unstructured.Unstructured, id string) bool {
+	field, _, _ := unstructured.NestedFieldNoCopy(claim.Object, "spec", "env")
+	env, _ := field.([]any)
+	for _, entry := range env {
+		variable, _ := entry.(map[string]any)
+		if variable["name"] == "OPENCODE_WORKER_ID" && variable["value"] == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Bridge) DeleteScaleTarget(ctx context.Context, r session.Root) error {
@@ -419,7 +439,3 @@ func (b *Bridge) DeleteScaleTarget(ctx context.Context, r session.Root) error {
 	}
 	return nil
 }
-
-
-
-

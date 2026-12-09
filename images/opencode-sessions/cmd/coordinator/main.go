@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,12 +19,17 @@ import (
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/session"
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/worker"
 	"github.com/btkostner/infrastructure/images/opencode-sessions/migrations"
+	"github.com/btkostner/infrastructure/images/opencode-sessions/notifications"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 )
 
-type config struct{ database, frontURL, frontPassword, workerMaster, pilotURL, projects, namespace, pool string }
+type config struct {
+	database, frontURL, frontPassword, workerMaster, pilotURL, projects, namespace, pool string
+	idleGrace                                                                            time.Duration
+}
 
 func loadConfig() (config, error) {
 	get := func(k string) string { return strings.TrimSpace(os.Getenv(k)) }
@@ -33,6 +39,11 @@ func loadConfig() (config, error) {
 			return c, errors.New(key + " is required")
 		}
 	}
+	grace, err := parseIdleGrace(get("OPENCODE_IDLE_GRACE"))
+	if err != nil {
+		return c, err
+	}
+	c.idleGrace = grace
 	if parsed, err := url.Parse(c.pilotURL); err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.Path != "" {
 		return c, errors.New("OPENCODE_PILOT_URL must be an HTTPS origin without a path")
 	}
@@ -84,8 +95,12 @@ func run(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
-	bridge := platform.NewBridge(kube, store, c.namespace, c.pool, c.workerMaster)
+	bridge := platform.NewBridge(kube, store, c.namespace, c.pool, c.workerMaster, c.idleGrace)
 	handler := gateway.New(store, bridge, gateway.Config{FrontURL: c.frontURL, FrontPassword: c.frontPassword, WorkerMaster: c.workerMaster, Projects: c.projects, PilotURL: c.pilotURL})
+	registry, e := notifications.OpenPostgresRegistry(db)
+	if e != nil { return e }
+	sender := &notifications.Sender{Registry: registry, Relay: &notifications.Relay{Origins: map[string]struct{}{"https://opencode-notify-relay.anomalyco.workers.dev": {}}}}
+	handler.EnableNotifications(sender)
 	httpServer := &http.Server{Addr: ":8080", Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	scaler := platform.NewScaler(store, c.namespace)
 	reconciler := platform.NewReconciler(store, bridge)
@@ -107,3 +122,17 @@ func run(ctx context.Context) error {
 		return e
 	}
 }
+
+const defaultIdleGrace = 30 * time.Minute
+
+func parseIdleGrace(value string) (time.Duration, error) {
+	if value == "" {
+		return defaultIdleGrace, nil
+	}
+	grace, err := time.ParseDuration(value)
+	if err != nil || grace <= 0 || grace%time.Second != 0 || grace/time.Second > math.MaxInt32 {
+		return 0, errors.New("OPENCODE_IDLE_GRACE must be a positive duration in whole seconds within KEDA's int32 range")
+	}
+	return grace, nil
+}
+

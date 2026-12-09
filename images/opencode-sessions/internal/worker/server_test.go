@@ -95,6 +95,10 @@ func TestNativeProxyRejectsStaleGenerationAndStreamsAuthenticatedEvents(t *testi
 	nativeRequests := 0
 	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		nativeRequests++
+		if r.Header.Get(TrustedHostHeader) != "" || r.Host == "" {
+			http.Error(w, "internal host header leaked or native host missing", http.StatusBadRequest)
+			return
+		}
 		user, password, ok := r.BasicAuth()
 		if !ok || user != "opencode" || password != secret {
 			http.Error(w, "native authorization missing", http.StatusUnauthorized)
@@ -147,6 +151,7 @@ func TestNativeProxyRejectsStaleGenerationAndStreamsAuthenticatedEvents(t *testi
 	current.SetBasicAuth(Username, secret)
 	current.Header.Set(GenerationHeader, "generation-2")
 	current.Header.Set("Cookie", "browser=session")
+	current.Header.Set(TrustedHostHeader, "attacker.example")
 	response, err := http.DefaultClient.Do(current)
 	if err != nil {
 		t.Fatal(err)
@@ -166,6 +171,10 @@ func TestNativeProxyPreservesProtocolUpgrade(t *testing.T) {
 	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Upgrade") != "test-stream" {
 			http.Error(w, "upgrade header missing", http.StatusBadRequest)
+			return
+		}
+		if r.Host != "pilot.example" || r.Header.Get("Origin") != "https://pilot.example" || r.Header.Get(TrustedHostHeader) != "" {
+			http.Error(w, "trusted terminal host or Origin missing", http.StatusBadRequest)
 			return
 		}
 		user, password, ok := r.BasicAuth()
@@ -190,12 +199,14 @@ func TestNativeProxyPreservesProtocolUpgrade(t *testing.T) {
 	worker := httptest.NewServer(server.handler())
 	defer worker.Close()
 
-	req, err := http.NewRequest(http.MethodGet, worker.URL+"/api/pty/resource", nil)
+	req, err := http.NewRequest(http.MethodGet, worker.URL+"/api/pty/pty_resource/connect?ticket=one", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.SetBasicAuth(Username, secret)
 	req.Header.Set(GenerationHeader, "generation-2")
+	req.Header.Set(TrustedHostHeader, "pilot.example")
+	req.Header.Set("Origin", "https://pilot.example")
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "test-stream")
 	response, err := http.DefaultClient.Do(req)

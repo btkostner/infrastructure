@@ -19,12 +19,13 @@ type Root struct {
 	IdleSince, ObservedAt                                                                      *time.Time
 }
 type Operation struct {
-	ID, RootID, Kind, Subject, State, Attempt, Generation string
+	ID, RootID, Kind, Subject, State, Attempt, Generation              string
 	RequestKey, NativeID, Method, Path, ContentType, ResultContentType string
-	Payload json.RawMessage
-	Body, Result []byte
-	Status *int
-	LeaseUntil *time.Time
+	NotificationBinding                                                string
+	Payload                                                             json.RawMessage
+	Body, Result                                                        []byte
+	Status                                                              *int
+	LeaseUntil                                                          *time.Time
 }
 
 func New(db *pgxpool.Pool) *Store { return &Store{db: db} }
@@ -122,7 +123,7 @@ func (s *Store) ClaimNext(ctx context.Context, rootID, generation string) (Opera
 		return Operation{}, pgx.ErrNoRows
 	}
 	var op Operation
-	e = tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE root_id=$1 AND state='queued' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`, rootID).Scan(&op.ID, &op.RootID, &op.Kind, &op.Subject, &op.Payload, &op.State, &op.Attempt, &op.Generation, &op.LeaseUntil, &op.RequestKey, &op.NativeID, &op.Method, &op.Path, &op.ContentType, &op.Body, &op.Status, &op.Result, &op.ResultContentType)
+	e = tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE root_id=$1 AND state='queued' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`, rootID).Scan(&op.ID, &op.RootID, &op.Kind, &op.Subject, &op.Payload, &op.State, &op.Attempt, &op.Generation, &op.LeaseUntil, &op.RequestKey, &op.NativeID, &op.Method, &op.Path, &op.ContentType, &op.Body, &op.Status, &op.Result, &op.ResultContentType, &op.NotificationBinding)
 	if e != nil {
 		return Operation{}, e
 	}
@@ -351,7 +352,7 @@ func (s *Store) RootByResourceName(ctx context.Context, name string) (Root, erro
 
 func (s *Store) Demand(ctx context.Context, rootID string) (bool, error) {
 	var busy bool
-	err := s.db.QueryRow(ctx, `SELECT ((SELECT count(*) FROM operations WHERE root_id=$1 AND state IN ('queued','running','uncertain')) + (SELECT count(*) FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) > 0) OR (r.state='active' AND r.native_busy) FROM roots r WHERE r.id=$1`, rootID).Scan(&busy)
+	err := s.db.QueryRow(ctx, `SELECT ((SELECT count(*) FROM operations WHERE root_id=$1 AND state IN ('queued','running','accepted','uncertain')) + (SELECT count(*) FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) > 0) OR (r.state='active' AND r.native_busy) FROM roots r WHERE r.id=$1`, rootID).Scan(&busy)
 	return busy, err
 }
 func (s *Store) IdleSince(ctx context.Context, rootID string) (*time.Time, error) {
@@ -359,7 +360,7 @@ func (s *Store) IdleSince(ctx context.Context, rootID string) (*time.Time, error
 	e := s.db.QueryRow(ctx, `SELECT idle_since FROM roots WHERE id=$1 AND state='active'`, rootID).Scan(&t)
 	return t, e
 }
-func (s *Store) BeginSuspend(ctx context.Context, rootID string) (bool, error) {
+func (s *Store) BeginSuspend(ctx context.Context, rootID string, idleGrace time.Duration) (bool, error) {
 	tx, e := s.db.Begin(ctx)
 	if e != nil {
 		return false, e
@@ -373,17 +374,17 @@ func (s *Store) BeginSuspend(ctx context.Context, rootID string) (bool, error) {
 	if state != "active" {
 		return false, nil
 	}
-	var busy bool
-	e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','uncertain')) OR EXISTS(SELECT 1 FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) OR native_busy OR observed_at IS NULL OR observed_at < clock_timestamp()-interval '30 seconds' FROM roots WHERE id=$1`, rootID).Scan(&busy)
+	var ready bool
+	e = tx.QueryRow(ctx, `SELECT COALESCE(idle_since <= clock_timestamp()-$2*interval '1 second'
+		AND observed_at >= clock_timestamp()-interval '30 seconds'
+		AND NOT native_busy, false)
+		AND NOT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','accepted','uncertain'))
+		AND NOT EXISTS(SELECT 1 FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity)
+		FROM roots WHERE id=$1`, rootID, int64(idleGrace/time.Second)).Scan(&ready)
 	if e != nil {
 		return false, e
 	}
-	var idle *time.Time
-	e = tx.QueryRow(ctx, `SELECT idle_since FROM roots WHERE id=$1`, rootID).Scan(&idle)
-	if e != nil {
-		return false, e
-	}
-	if busy || idle == nil || time.Since(*idle) < 2*time.Minute {
+	if !ready {
 		return false, nil
 	}
 	_, e = tx.Exec(ctx, `UPDATE roots SET state='suspending',updated_at=clock_timestamp() WHERE id=$1 AND state='active'`, rootID)
@@ -442,6 +443,9 @@ func (s *Store) CompleteWake(ctx context.Context, rootID string) error {
 	_, err := s.db.Exec(ctx, `UPDATE operations SET state='done',lease_until=NULL WHERE root_id=$1 AND kind='wake' AND state IN ('queued','uncertain')`, rootID)
 	return err
 }
+
+const idleExpiry = 7 * 24 * time.Hour
+
 func (s *Store) BeginExpiry(ctx context.Context, rootID string) (Root, bool, error) {
 	tx, e := s.db.Begin(ctx)
 	if e != nil {
@@ -449,11 +453,13 @@ func (s *Store) BeginExpiry(ctx context.Context, rootID string) (Root, bool, err
 	}
 	defer tx.Rollback(ctx)
 	var r Root
-	var abandoned bool
+	var abandoned, expiredIdle bool
 	e = tx.QueryRow(ctx, `SELECT id,source,project,COALESCE(directory,''),COALESCE(native_root,''),state,phase,claim_uid,sandbox_uid,generation,idle_since,observed_at,
-		phase='failed' OR (phase='preparing' AND created_at <= clock_timestamp()-interval '15 minutes')
-		FROM roots WHERE id=$1 FOR UPDATE`, rootID).
-		Scan(&r.ID, &r.Source, &r.Project, &r.Directory, &r.NativeRoot, &r.State, &r.Phase, &r.ClaimUID, &r.SandboxUID, &r.Generation, &r.IdleSince, &r.ObservedAt, &abandoned)
+		phase='failed' OR (phase='preparing' AND created_at <= clock_timestamp()-interval '15 minutes'),
+		COALESCE(idle_since <= clock_timestamp()-$2*interval '1 second'
+			AND (state <> 'active' OR observed_at >= clock_timestamp()-interval '30 seconds'), false)
+		FROM roots WHERE id=$1 FOR UPDATE`, rootID, int64(idleExpiry/time.Second)).
+		Scan(&r.ID, &r.Source, &r.Project, &r.Directory, &r.NativeRoot, &r.State, &r.Phase, &r.ClaimUID, &r.SandboxUID, &r.Generation, &r.IdleSince, &r.ObservedAt, &abandoned, &expiredIdle)
 	if e != nil {
 		return Root{}, false, e
 	}
@@ -467,11 +473,11 @@ func (s *Store) BeginExpiry(ctx context.Context, rootID string) (Root, bool, err
 			return Root{}, false, e
 		}
 	} else {
-		if r.IdleSince == nil || time.Since(*r.IdleSince) < 168*time.Hour {
+		if !expiredIdle {
 			return r, false, nil
 		}
 		var busy bool
-		e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','uncertain')) OR EXISTS(SELECT 1 FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) OR native_busy FROM roots WHERE id=$1`, rootID).Scan(&busy)
+		e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','accepted','uncertain')) OR EXISTS(SELECT 1 FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) OR native_busy FROM roots WHERE id=$1`, rootID).Scan(&busy)
 		if e != nil || busy {
 			return r, false, e
 		}
@@ -491,15 +497,36 @@ func (s *Store) BeginExpiry(ctx context.Context, rootID string) (Root, bool, err
 	return r, true, nil
 }
 func (s *Store) FinishExpiry(ctx context.Context, rootID string) error {
-	tag, e := s.db.Exec(ctx, `UPDATE roots SET state='expired',updated_at=clock_timestamp() WHERE id=$1 AND state='expiring'`, rootID)
-	if e != nil {
-		return e
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `UPDATE roots SET state='expired',source='',project='',directory=NULL,native_root=NULL,
+		claim_uid='',sandbox_uid='',generation='',idle_since=NULL,observed_at=NULL,native_busy=false,
+		updated_at=clock_timestamp() WHERE id=$1 AND state='expiring'`, rootID)
+	if err != nil {
+		return err
 	}
 	if tag.RowsAffected() != 1 {
 		return errors.New("expiry fence lost")
 	}
-	return nil
+	for _, query := range []string{
+		`DELETE FROM root_heads WHERE root_id=$1`,
+		`DELETE FROM resources WHERE root_id=$1`,
+		`DELETE FROM leases WHERE root_id=$1`,
+		`DELETE FROM operations WHERE root_id=$1`,
+	} {
+		if _, err = tx.Exec(ctx, query, rootID); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(ctx, `UPDATE sessions SET parent_id=NULL,state='retired',projection=NULL WHERE root_id=$1`, rootID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
+
 func (s *Store) RememberResource(ctx context.Context, kind, id, rootID, generation string) error {
 	tag, e := s.db.Exec(ctx, `INSERT INTO resources(kind,id,root_id,generation) VALUES($1,$2,$3,$4) ON CONFLICT(kind,id) DO UPDATE SET generation=EXCLUDED.generation WHERE resources.root_id=EXCLUDED.root_id`, kind, id, rootID, generation)
 	if e != nil {
@@ -527,7 +554,7 @@ func (s *Store) Resources(ctx context.Context, rootID string) (map[string]string
 	return m, rows.Err()
 }
 func (s *Store) Stats(ctx context.Context) (active, queued int, e error) {
-	e = s.db.QueryRow(ctx, `SELECT (SELECT count(*) FROM roots WHERE state='active'),(SELECT count(*) FROM operations WHERE state IN ('queued','running','uncertain'))`).Scan(&active, &queued)
+	e = s.db.QueryRow(ctx, `SELECT (SELECT count(*) FROM roots WHERE state='active'),(SELECT count(*) FROM operations WHERE state IN ('queued','running','accepted','uncertain'))`).Scan(&active, &queued)
 	return
 }
 func (s *Store) MarkUncertain(ctx context.Context, op Operation) error {

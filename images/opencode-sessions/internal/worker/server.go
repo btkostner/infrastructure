@@ -16,15 +16,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	Username         = "worker"
-	Port             = "4097"
-	GenerationHeader = "X-OpenCode-Worker-Generation"
+	Username             = "worker"
+	Port                 = "4097"
+	GenerationHeader     = "X-OpenCode-Worker-Generation"
+	TrustedHostHeader    = "X-OpenCode-Trusted-Host"
 )
 
 func Secret(master, rootID string) string {
@@ -100,10 +102,16 @@ func (s *Server) handler() http.Handler {
 	proxy := &httputil.ReverseProxy{
 		Transport: generationTransport{s},
 		Rewrite: func(r *httputil.ProxyRequest) {
+			trustedHost := ""
+			if isPTYTerminalRoute(r.In) {
+				trustedHost = r.In.Header.Get(TrustedHostHeader)
+			}
 			r.SetURL(s.target)
 			r.Out.Header.Del(GenerationHeader)
+			r.Out.Header.Del(TrustedHostHeader)
 			r.Out.Header.Del("Cookie")
 			r.Out.Header.Del("X-Forwarded-Authorization")
+			if trustedHost != "" && validTrustedHost(trustedHost) { r.Out.Host = trustedHost }
 			r.Out.SetBasicAuth("opencode", s.password)
 			if query := r.Out.URL.Query(); query.Has("auth_token") {
 				query.Del("auth_token")
@@ -364,3 +372,15 @@ func (t generationTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 }
 
 type generationKey struct{}
+var ptyTerminalPath = regexp.MustCompile(`^/api/(?:pty|experimental/persistent-pty)/[A-Za-z0-9_-]+/connect(?:-token)?$`)
+
+func isPTYTerminalRoute(r *http.Request) bool {
+	return r != nil && (r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/connect") && ptyTerminalPath.MatchString(r.URL.Path) ||
+		r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/connect-token") && ptyTerminalPath.MatchString(r.URL.Path))
+}
+
+func validTrustedHost(host string) bool {
+	if host == "" { return false }
+	parsed, err := url.Parse("https://" + host)
+	return err == nil && parsed.Host == host && parsed.User == nil && parsed.Path == "" && parsed.RawQuery == "" && parsed.Fragment == ""
+}

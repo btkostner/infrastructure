@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/session"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 type Reconciler struct {
@@ -55,7 +54,12 @@ func (r *Reconciler) Step(ctx context.Context) error {
 			}
 		}
 		if root.State == "expiring" {
-			if err := r.bridge.DeleteClaim(ctx, root); err != nil && !apierrors.IsNotFound(err) {
+			claimGone, err := r.bridge.DeleteClaim(ctx, root)
+			if err != nil {
+				log.Printf("session %s: delete expired claim: %v", root.ID, err)
+				continue
+			}
+			if !claimGone {
 				continue
 			}
 			if err := r.bridge.DeleteScaleTarget(ctx, root); err != nil {
@@ -148,7 +152,7 @@ func (r *Reconciler) Step(ctx context.Context) error {
 		if root.State != "active" || desired > 0 {
 			continue
 		}
-		if ok, err := r.sessions.BeginSuspend(ctx, root.ID); err != nil {
+		if ok, err := r.sessions.BeginSuspend(ctx, root.ID, r.bridge.idleGrace); err != nil {
 			continue
 		} else if ok {
 			current, getErr := r.sessions.Root(ctx, root.ID)
@@ -167,4 +171,3 @@ func (r *Reconciler) Step(ctx context.Context) error {
 	}
 	return nil
 }
-

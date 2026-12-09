@@ -13,19 +13,21 @@ var ErrMutationConflict = errors.New("idempotency key conflicts with a different
 
 type Mutation struct {
 	Key, Kind, Subject, NativeID, Method, Path, ContentType string
-	Body                                                    []byte
+	NotificationCallback                                  string
+	Body                                                   []byte
 }
+
 
 type SessionProjection struct {
 	ID, RootID, ParentID string
 	Projection           json.RawMessage
 }
 
-const operationColumns = `id,root_id,kind,subject,payload,state,attempt,generation,lease_until,COALESCE(request_key,''),native_id,method,path,content_type,body,status,result,result_content_type`
+const operationColumns = `id,root_id,kind,subject,payload,state,attempt,generation,lease_until,COALESCE(request_key,''),native_id,method,path,content_type,body,status,result,result_content_type,COALESCE(notification_binding,'')`
 
 func scanOperation(row pgx.Row) (Operation, error) {
 	var op Operation
-	err := row.Scan(&op.ID, &op.RootID, &op.Kind, &op.Subject, &op.Payload, &op.State, &op.Attempt, &op.Generation, &op.LeaseUntil, &op.RequestKey, &op.NativeID, &op.Method, &op.Path, &op.ContentType, &op.Body, &op.Status, &op.Result, &op.ResultContentType)
+	err := row.Scan(&op.ID, &op.RootID, &op.Kind, &op.Subject, &op.Payload, &op.State, &op.Attempt, &op.Generation, &op.LeaseUntil, &op.RequestKey, &op.NativeID, &op.Method, &op.Path, &op.ContentType, &op.Body, &op.Status, &op.Result, &op.ResultContentType, &op.NotificationBinding)
 	return op, err
 }
 
@@ -126,9 +128,9 @@ func (s *Store) EnqueueMutation(ctx context.Context, rootID string, m Mutation) 
 		return Operation{}, fmt.Errorf("session root is fenced in %s", state)
 	}
 	if keyed {
-		_, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,request_key,native_id,method,path,content_type,body,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING`, id, rootID, m.Kind, m.Subject, m.Key, m.NativeID, m.Method, m.Path, m.ContentType, m.Body, json.RawMessage(`{}`))
+		_, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,request_key,native_id,method,path,content_type,body,payload,notification_binding) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULLIF($12,'')) ON CONFLICT DO NOTHING`, id, rootID, m.Kind, m.Subject, m.Key, m.NativeID, m.Method, m.Path, m.ContentType, m.Body, json.RawMessage(`{}`), m.NotificationCallback)
 	} else {
-		_, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,native_id,method,path,content_type,body,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, id, rootID, m.Kind, m.Subject, m.NativeID, m.Method, m.Path, m.ContentType, m.Body, json.RawMessage(`{}`))
+		_, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,native_id,method,path,content_type,body,payload,notification_binding) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULLIF($11,''))`, id, rootID, m.Kind, m.Subject, m.NativeID, m.Method, m.Path, m.ContentType, m.Body, json.RawMessage(`{}`), m.NotificationCallback)
 	}
 	if err != nil {
 		return Operation{}, err
@@ -144,7 +146,7 @@ func (s *Store) EnqueueMutation(ctx context.Context, rootID string, m Mutation) 
 	if err != nil {
 		return Operation{}, err
 	}
-	if op.Kind != m.Kind || op.Subject != m.Subject || op.NativeID != m.NativeID || op.Method != m.Method || op.Path != m.Path || op.ContentType != m.ContentType || string(op.Body) != string(m.Body) {
+	if op.Kind != m.Kind || op.Subject != m.Subject || op.NativeID != m.NativeID || op.Method != m.Method || op.Path != m.Path || op.ContentType != m.ContentType || string(op.Body) != string(m.Body) || op.NotificationBinding != m.NotificationCallback {
 		return Operation{}, ErrMutationConflict
 	}
 	if _, err = tx.Exec(ctx, `UPDATE roots SET idle_since=NULL,activity_version=activity_version+1,updated_at=clock_timestamp() WHERE id=$1`, rootID); err != nil {
@@ -155,7 +157,6 @@ func (s *Store) EnqueueMutation(ctx context.Context, rootID string, m Mutation) 
 	}
 	return op, nil
 }
-
 
 func (s *Store) GetOperation(ctx context.Context, id string) (Operation, error) {
 	return scanOperation(s.db.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE id=$1`, id))
@@ -220,8 +221,6 @@ func (s *Store) AcceptOperation(ctx context.Context, op Operation, status int, r
 func (s *Store) ObserveOperation(ctx context.Context, op Operation, status int, result []byte, contentType string) error {
 	return s.recordNativeResult(ctx, op, "done", status, result, contentType)
 }
-
-
 
 func (s *Store) recordNativeResult(ctx context.Context, op Operation, state string, status int, result []byte, contentType string) error {
 	tx, err := s.db.Begin(ctx)
@@ -293,7 +292,7 @@ func (s *Store) RecordActivity(ctx context.Context, rootID, generation string, v
 		return errors.New("stale native activity observation")
 	}
 	var ops, leases int
-	if err = tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM operations WHERE root_id=$1 AND state IN ('queued','running','uncertain')),(SELECT count(*) FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity)`, rootID).Scan(&ops, &leases); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM operations WHERE root_id=$1 AND state IN ('queued','running','accepted','uncertain')),(SELECT count(*) FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity)`, rootID).Scan(&ops, &leases); err != nil {
 		return err
 	}
 	if !busy && (ops > 0 || leases > 0) {
@@ -351,6 +350,15 @@ func (s *Store) ListSessions(ctx context.Context, rootID string) ([]SessionProje
 	}
 	return out, rows.Err()
 }
+func (s *Store) SessionDetailProjection(ctx context.Context, rootID, sessionID string) (json.RawMessage, error) {
+	var projection json.RawMessage
+	err := s.db.QueryRow(ctx, `SELECT s.projection FROM sessions s JOIN roots r ON r.id=s.root_id WHERE s.id=$1 AND s.root_id=$2 AND s.state='ready' AND r.state NOT IN ('expiring','expired')`, sessionID, rootID).Scan(&projection)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return projection, err
+}
+
 func (s *Store) RefreshSessionProjection(ctx context.Context, rootID, sessionID string, projection json.RawMessage) error {
 	tag, err := s.db.Exec(ctx, `UPDATE sessions SET projection=$3 WHERE id=$1 AND root_id=$2 AND state='ready'`, sessionID, rootID, projection)
 	if err != nil {
