@@ -33,7 +33,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: coordinator
-          image: ghcr.io/btkostner/opencode-sessions-coordinator:sha-56e8b2acd2c55445a464b0ff332d6c71dcb98e2f
+          image: ghcr.io/btkostner/opencode-sessions-coordinator:sha-04648783343108078e5cbb3902199cee3f50034f
           imagePullPolicy: Always
           ports:
             - name: http
@@ -99,3 +99,6 @@ spec:
               value: opencode-workers
             - name: OPENCODE_SANDBOX_TEMPLATE
               value: opencode-worker
+            # Session data expires after seven days of continuous idle, regardless of the suspend grace.
+            - name: OPENCODE_IDLE_GRACE
+              value: 30m

@@ -20,7 +20,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: worker
-          image: ghcr.io/btkostner/opencode-sessions-worker:sha-8cb2be3a6dd9921e7bd625a997239dbb07d361c1
+          image: ghcr.io/btkostner/opencode-sessions-worker:sha-04648783343108078e5cbb3902199cee3f50034f
           imagePullPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false
