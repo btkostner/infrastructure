@@ -2,13 +2,109 @@ package platform
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/session"
+	"github.com/btkostner/infrastructure/images/opencode-sessions/migrations"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
 )
+
+func TestReconcileReclaimsLastDeletedSessionAndResumesExpiry(t *testing.T) {
+	dsn := os.Getenv("OPENCODE_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("OPENCODE_TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	admin, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	schema := fmt.Sprintf("session_cleanup_%d", time.Now().UnixNano())
+	if _, err = admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = admin.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE") }()
+	config, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.ConnConfig.RuntimeParams["search_path"] = schema
+	db, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := session.New(db)
+	if err = store.Migrate(ctx, migrations.Initial); err != nil {
+		t.Fatal(err)
+	}
+	root, err := store.Admit(ctx, "source", "immediate-delete")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.BindWorktree(ctx, root.ID, "/work/"+root.ID, "/data/worktrees/"+root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(ctx, `INSERT INTO sessions(id,root_id,state) VALUES('platform-delete-session',$1,'ready')`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	op, err := store.RequestSessionDelete(ctx, root.ID, "platform-delete-session", "/api/session/platform-delete-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := store.ClaimOperation(ctx, op.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.ObserveOperation(ctx, claimed, 204, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"not found","reason":"NotFound","code":404}`))
+	}))
+	defer server.Close()
+	client, err := dynamic.NewForConfig(&rest.Config{Host: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconciler := NewReconciler(store, NewBridge(client, store, "workers", "pool", "", time.Minute))
+	reconciler.reconcileRoot(ctx, root.ID)
+	current, err := store.Root(ctx, root.ID)
+	if err != nil || current.State != "expired" {
+		t.Fatalf("confirmed last DELETE did not complete worker teardown: state=%q err=%v", current.State, err)
+	}
+	receipt, err := store.SessionDeleteOperation(ctx, root.ID, "platform-delete-session")
+	if err != nil || receipt.ID != op.ID {
+		t.Fatalf("teardown did not preserve delete receipt: %+v err=%v", receipt, err)
+	}
+
+	// A coordinator restart sees the durable expiring fence and safely finishes it.
+	restarted, err := store.Admit(ctx, "source", "interrupted-expiry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(ctx, `UPDATE roots SET state='expiring' WHERE id=$1`, restarted.ID); err != nil {
+		t.Fatal(err)
+	}
+	reconciler.reconcileRoot(ctx, restarted.ID)
+	current, err = store.Root(ctx, restarted.ID)
+	if err != nil || current.State != "expired" {
+		t.Fatalf("interrupted teardown did not resume: state=%q err=%v", current.State, err)
+	}
+}
 
 func TestReconcileSlowRootDoesNotBlockAdmissionAndIsSingleFlight(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

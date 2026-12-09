@@ -66,9 +66,12 @@ func (s *Store) AdmitWorktree(ctx context.Context, in WorktreeAdmission) (Root, 
 			r.claim_uid,r.sandbox_uid,r.generation,r.idle_since,r.observed_at,
 			COALESCE(o.payload->>'from',''),COALESCE(o.payload->>'branch','')
 			FROM roots r JOIN operations o ON o.id='prepare-'||r.id
-			WHERE r.source=$1 AND r.project=$2 AND r.admission_key=$3`, in.Source, in.Project, in.Key).
+			WHERE r.source=$1 AND r.project=$2 AND r.admission_key=$3 FOR UPDATE OF r`, in.Source, in.Project, in.Key).
 			Scan(&root.ID, &root.Directory, &root.NativeRoot, &root.State, &root.Phase,
 				&root.ClaimUID, &root.SandboxUID, &root.Generation, &root.IdleSince, &root.ObservedAt, &from, &branch)
+		if err == nil && (root.State == "expiring" || root.State == "expired") {
+			return Root{}, ErrSessionCreateGone
+		}
 		if err == nil && (branch != in.Branch || from != in.From && !(from == "" && in.AllowLegacyReplay)) {
 			return Root{}, ErrMutationConflict
 		}
@@ -272,6 +275,9 @@ func (s *Store) recordNativeResult(ctx context.Context, op Operation, state stri
 		if err = retireCatalogTree(ctx, tx, rootID, op.Subject); err != nil {
 			return err
 		}
+		if _, err = tx.Exec(ctx, `UPDATE roots SET delete_confirmed=true WHERE id=$1`, rootID); err != nil {
+			return err
+		}
 	}
 	if _, err = tx.Exec(ctx, `UPDATE roots SET idle_since=NULL,activity_version=activity_version+1 WHERE id=$1`, rootID); err != nil {
 		return err
@@ -454,22 +460,52 @@ func (s *Store) RequestSessionDelete(ctx context.Context, rootID, sessionID, pat
 	if rootState != "active" && rootState != "parked" && rootState != "suspending" {
 		return Operation{}, errors.New("session root is expiring")
 	}
-	var state string
+	var state, createState string
 	if err = tx.QueryRow(ctx, `SELECT state FROM sessions WHERE id=$1 AND root_id=$2 FOR UPDATE`, sessionID, rootID).Scan(&state); err != nil {
 		return Operation{}, err
 	}
 	if state == "deleted" || state == "retired" {
 		return Operation{}, pgx.ErrNoRows
 	}
-	if _, err = tx.Exec(ctx, `UPDATE sessions SET delete_pending=true WHERE id=$1 AND root_id=$2`, sessionID, rootID); err != nil {
-		return Operation{}, err
+	localCancel := false
+	if state == "creating" {
+		err = tx.QueryRow(ctx, `SELECT state FROM operations WHERE id=$1 AND root_id=$2 AND kind='create' FOR UPDATE`, "create-"+sessionID, rootID).Scan(&createState)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return Operation{}, err
+		}
+		if err == nil && createState == "queued" {
+			var hasChildren bool
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sessions WHERE root_id=$1 AND parent_id=$2)`, rootID, sessionID).Scan(&hasChildren); err != nil {
+				return Operation{}, err
+			}
+			localCancel = !hasChildren
+		}
 	}
-	if _, err = tx.Exec(ctx, `UPDATE operations SET state=CASE WHEN state='queued' THEN 'done' ELSE 'uncertain' END,lease_until=NULL WHERE id=$1 AND kind='create' AND state IN ('queued','running')`, "create-"+sessionID); err != nil {
-		return Operation{}, err
+	if !localCancel {
+		if _, err = tx.Exec(ctx, `UPDATE sessions SET delete_pending=true WHERE id=$1 AND root_id=$2`, sessionID, rootID); err != nil {
+			return Operation{}, err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE operations SET state=CASE WHEN state='queued' THEN 'done' ELSE 'uncertain' END,lease_until=NULL WHERE id=$1 AND kind='create' AND state IN ('queued','running')`, "create-"+sessionID); err != nil {
+			return Operation{}, err
+		}
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,request_key,native_id,method,path,payload) VALUES($1,$2,'delete',$3,$4,$3,'DELETE',$5,'{}') ON CONFLICT(root_id,request_key) WHERE request_key IS NOT NULL DO NOTHING`, id, rootID, sessionID, "delete-"+sessionID, path)
 	if err != nil {
 		return Operation{}, err
+	}
+	if localCancel {
+		if _, err = tx.Exec(ctx, `UPDATE operations SET state='done',lease_until=NULL WHERE id=$1 AND root_id=$2 AND kind='create' AND state='queued'`, "create-"+sessionID, rootID); err != nil {
+			return Operation{}, err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE sessions SET state='deleted',delete_pending=false WHERE id=$1 AND root_id=$2 AND state='creating'`, sessionID, rootID); err != nil {
+			return Operation{}, err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE operations SET state='done',status=204,lease_until=NULL WHERE root_id=$1 AND kind='delete' AND subject=$2 AND request_key=$3`, rootID, sessionID, "delete-"+sessionID); err != nil {
+			return Operation{}, err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE roots SET delete_confirmed=true WHERE id=$1`, rootID); err != nil {
+			return Operation{}, err
+		}
 	}
 	op, err := scanOperation(tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE root_id=$1 AND request_key=$2 FOR UPDATE`, rootID, "delete-"+sessionID))
 	if err != nil {
@@ -485,6 +521,11 @@ func (s *Store) RequestSessionDelete(ctx context.Context, rootID, sessionID, pat
 		return Operation{}, err
 	}
 	return op, nil
+}
+func (s *Store) SessionDeleteOperation(ctx context.Context, rootID, sessionID string) (Operation, error) {
+	return scanOperation(s.db.QueryRow(ctx, `SELECT `+operationColumns+`
+		FROM operations WHERE root_id=$1 AND kind='delete' AND subject=$2 AND request_key=$3`,
+		rootID, sessionID, "delete-"+sessionID))
 }
 func (s *Store) ResolveSessionForDelete(ctx context.Context, id string) (Root, error) {
 	var rootID string

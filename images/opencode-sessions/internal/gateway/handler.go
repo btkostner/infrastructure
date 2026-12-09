@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -48,6 +49,7 @@ const pollInterval = 250 * time.Millisecond
 
 var resourceID = regexp.MustCompile(`^/api/(?:experimental/)?(blob|pty|persistent-pty|shell)/([^/]+)`)
 var sessionPath = regexp.MustCompile(`^/api/(?:experimental/)?session/([^/]+)`)
+var sessionTerminalPath = regexp.MustCompile(`^/api/experimental/session/[^/]+/terminal$`)
 var ptyConnectPath = regexp.MustCompile(`^/api/(?:pty|experimental/persistent-pty)/[A-Za-z0-9_-]+/connect$`)
 var ptyConnectTokenPath = regexp.MustCompile(`^/api/(?:pty|experimental/persistent-pty)/[A-Za-z0-9_-]+/connect-token$`)
 
@@ -161,10 +163,14 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request, ticketOnly bool)
 	var owner session.Root
 	var resourceGeneration string
 	var sessionState string
+	sessionDelete := len(m) > 1 && r.Method == http.MethodDelete && r.URL.Path == "/api/session/"+m[1]
 	var deletePending bool
 	if len(m) > 1 {
 		owner, sessionState, deletePending, err = h.store.SessionRoute(r.Context(), m[1])
 		switch {
+		case err == nil && sessionDelete:
+			h.deleteSession(w, r, owner, m[1], directory, sessionState, deletePending)
+			return
 		case err == nil && (deletePending || sessionState == "deleted" || sessionState == "retired" || owner.State == "expiring" || owner.State == "expired"):
 			http.Error(w, "session is deleted", http.StatusGone)
 			return
@@ -262,14 +268,7 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request, ticketOnly bool)
 		return
 	}
 	var mutation *session.Operation
-	if r.Method == http.MethodDelete && len(m) > 1 && r.URL.Path == "/api/session/"+m[1] {
-		op, e := h.store.RequestSessionDelete(r.Context(), owner.ID, m[1], r.URL.Path)
-		if e != nil {
-			http.Error(w, e.Error(), http.StatusConflict)
-			return
-		}
-		mutation = &op
-	} else if !isReadOnlyMethod(r.Method) {
+	if !isReadOnlyMethod(r.Method) {
 		body, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
 		if e != nil {
 			http.Error(w, "invalid mutation body", 400)
@@ -317,23 +316,6 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request, ticketOnly bool)
 			return
 		}
 		h.nudge(owner.ID)
-		if mutation.Kind == "delete" {
-			op, e := h.waitOperation(r.Context(), mutation.ID)
-			if e != nil {
-				http.Error(w, "session deletion is pending", http.StatusServiceUnavailable)
-				return
-			}
-			if op.Status == nil || (*op.Status < 200 || *op.Status >= 300) && *op.Status != http.StatusNotFound {
-				http.Error(w, "native session deletion failed", http.StatusBadGateway)
-				return
-			}
-			if err := h.store.PublishSessionTombstone(r.Context(), m[1], h.applyPrimaryCatalog); err != nil {
-				http.Error(w, "native primary session deletion is pending", http.StatusServiceUnavailable)
-				return
-			}
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
 	}
 	current, err := h.store.Root(r.Context(), owner.ID)
 	if err != nil {
@@ -837,7 +819,7 @@ func (h *Handler) rememberCreatedResource(ctx context.Context, rootID, generatio
 	switch {
 	case strings.HasPrefix(requestPath, "/api/experimental/blob"):
 		kind = "blob"
-	case strings.HasPrefix(requestPath, "/api/experimental/persistent-pty/"):
+	case sessionTerminalPath.MatchString(requestPath) || strings.HasPrefix(requestPath, "/api/experimental/persistent-pty/"):
 		kind = "persistent-pty"
 	case strings.HasPrefix(requestPath, "/api/pty"):
 		kind = "pty"
@@ -1150,6 +1132,57 @@ func (h *Handler) nativeSession(w http.ResponseWriter, r *http.Request, root ses
 	copyResponse(w, resp)
 }
 
+func (h *Handler) deleteSession(w http.ResponseWriter, r *http.Request, owner session.Root, id, directory, state string, pending bool) {
+	if directory != "" && owner.Directory != "" && path.Clean(owner.Directory) != directory {
+		http.Error(w, "session and directory conflict", http.StatusConflict)
+		return
+	}
+	ctx := r.Context()
+	var op session.Operation
+	var err error
+	if pending || state == "deleted" || state == "retired" || owner.State == "expiring" || owner.State == "expired" {
+		op, err = h.store.SessionDeleteOperation(ctx, owner.ID, id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			http.Error(w, "session is deleted", http.StatusGone)
+			return
+		}
+	} else {
+		op, err = h.store.RequestSessionDelete(ctx, owner.ID, id, r.URL.Path)
+		if err != nil {
+			http.Error(w, "session deletion could not be queued", http.StatusConflict)
+			return
+		}
+	}
+	if err != nil {
+		http.Error(w, "session deletion receipt unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if op.State != "done" {
+		if err := h.store.Wake(ctx, owner.ID); err != nil {
+			http.Error(w, "session deletion is pending", http.StatusServiceUnavailable)
+			return
+		}
+		h.nudge(owner.ID)
+		op, err = h.waitOperation(ctx, op.ID)
+		if err != nil {
+			http.Error(w, "session deletion is pending", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	if op.Status == nil || (*op.Status < 200 || *op.Status >= 300) && *op.Status != http.StatusNotFound {
+		http.Error(w, "native session deletion failed", http.StatusBadGateway)
+		return
+	}
+	if owner.State != "expired" {
+		h.nudge(owner.ID)
+	}
+	if err := h.store.PublishSessionTombstone(ctx, id, h.applyPrimaryCatalog); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		http.Error(w, "native primary session deletion is pending", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (h *Handler) waitOperation(ctx context.Context, id string) (session.Operation, error) {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
@@ -1345,6 +1378,7 @@ func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, target *url.UR
 		http.NotFound(w, r)
 		return
 	}
+	observeTerminals := r.Method == http.MethodGet && sessionTerminalPath.MatchString(r.URL.Path)
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.SetURL(target)
@@ -1355,6 +1389,9 @@ func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, target *url.UR
 			req.Out.Header.Del("X-OpenCode-Directory")
 			req.Out.Header.Del("X-Forwarded-Authorization")
 			req.Out.Header.Del(worker.TrustedHostHeader)
+			if observeTerminals {
+				req.Out.Header.Del("Accept-Encoding")
+			}
 			if isPTYTerminalRequest(req.In) && isAllowedPTYOrigin(req.In, h.cfg.PilotURL) {
 				if host, err := originHost(h.cfg.PilotURL); err == nil {
 					req.Out.Header.Set(worker.TrustedHostHeader, host)
@@ -1368,6 +1405,38 @@ func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, target *url.UR
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "owned worker unavailable", http.StatusBadGateway)
 		},
+	}
+	if observeTerminals {
+		proxy.ModifyResponse = func(resp *http.Response) error {
+			if resp.StatusCode != http.StatusOK {
+				return nil
+			}
+			const maxTerminalInventory = 4 << 20
+			body, err := io.ReadAll(io.LimitReader(resp.Body, maxTerminalInventory+1))
+			resp.Body.Close()
+			if err != nil {
+				return err
+			}
+			if len(body) > maxTerminalInventory {
+				return errors.New("terminal list exceeds the response size limit")
+			}
+			var list struct {
+				Data []struct{ ID string `json:"id"` } `json:"data"`
+			}
+			if err := json.Unmarshal(body, &list); err != nil {
+				return err
+			}
+			for _, terminal := range list.Data {
+				if terminal.ID == "" {
+					return errors.New("terminal list is missing a resource ID")
+				}
+				if err := h.store.RememberResource(r.Context(), "persistent-pty", terminal.ID, rootID, generation); err != nil {
+					return err
+				}
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(body))
+			return nil
+		}
 	}
 	proxy.ServeHTTP(w, r)
 }

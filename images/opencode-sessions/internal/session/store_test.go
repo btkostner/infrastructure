@@ -192,13 +192,28 @@ func TestLateDeleteFencesCreateBinding(t *testing.T) {
 	if err = <-retireResult; err != nil {
 		t.Fatal(err)
 	}
-	_ = <-bindResult // It may commit before DELETE, but can never undo the subsequent retirement.
 	retired, err := s.SessionRetired(ctx, root.ID, "ses_race")
-	if err != nil || retired {
-		t.Fatalf("pending delete retired marker = %t, %v", retired, err)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err = s.ResolveSession(ctx, "ses_race"); err != nil {
-		t.Fatalf("pending delete hid session before native confirmation: %v", err)
+	if bindErr := <-bindResult; bindErr == nil {
+		if retired {
+			t.Fatal("successful create binding was retired")
+		}
+		if _, err = s.ResolveSession(ctx, "ses_race"); err != nil {
+			t.Fatalf("create that won the root fence was hidden: %v", err)
+		}
+	} else {
+		if !retired {
+			t.Fatalf("queued create cancellation did not retire its session: %v", bindErr)
+		}
+		if _, err = s.ResolveSession(ctx, "ses_race"); err == nil {
+			t.Fatal("locally canceled session remained routable")
+		}
+		op, e := s.SessionDeleteOperation(ctx, root.ID, "ses_race")
+		if e != nil || op.State != "done" || op.Status == nil || *op.Status != 204 {
+			t.Fatalf("local cancellation receipt=%+v err=%v", op, e)
+		}
 	}
 }
 
@@ -409,6 +424,180 @@ func TestDeleteIntentRemainsRoutableUntilNativeConfirmation(t *testing.T) {
 		t.Fatal("confirmed native deletion remained routable")
 	}
 }
+func TestConfirmedDeleteReclaimsOnlyAfterLastSessionAndKeepsReceipt(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	root, err := s.Admit(ctx, "https://example.invalid/source", "delete-cleanup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareTestRoot(t, s, root)
+	for _, row := range []struct{ id, parent string }{
+		{"delete-parent", ""},
+		{"delete-child", "delete-parent"},
+		{"surviving-session", ""},
+	} {
+		if _, err = s.db.Exec(ctx, `INSERT INTO sessions(id,root_id,parent_id,state) VALUES($1,$2,NULLIF($3,''),'ready')`, row.id, root.ID, row.parent); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	acknowledgeDelete := func(id string, status int) Operation {
+		t.Helper()
+		op, e := s.RequestSessionDelete(ctx, root.ID, id, "/api/session/"+id)
+		if e != nil {
+			t.Fatal(e)
+		}
+		claimed, e := s.ClaimOperation(ctx, op.ID, "")
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = s.ObserveOperation(ctx, claimed, status, []byte("{}"), "application/json"); e != nil {
+			t.Fatal(e)
+		}
+		return op
+	}
+	parentDelete := acknowledgeDelete("delete-parent", 404)
+	var intent bool
+	if err = s.db.QueryRow(ctx, `SELECT delete_confirmed FROM roots WHERE id=$1`, root.ID).Scan(&intent); err != nil || !intent {
+		t.Fatalf("durable delete intent = %t, %v", intent, err)
+	}
+	if op, e := s.SessionDeleteOperation(ctx, root.ID, "delete-parent"); e != nil || op.ID != parentDelete.ID || op.State != "done" {
+		t.Fatalf("durable DELETE receipt = %+v, %v", op, e)
+	}
+	for _, id := range []string{"delete-parent", "delete-child"} {
+		var state string
+		if err = s.db.QueryRow(ctx, `SELECT state FROM sessions WHERE id=$1`, id).Scan(&state); err != nil || state != "deleted" {
+			t.Fatalf("cascade state %s = %q, %v", id, state, err)
+		}
+	}
+	if _, started, e := s.BeginExpiry(ctx, root.ID); e != nil || started {
+		t.Fatalf("shared root was reclaimed: started=%t err=%v", started, e)
+	}
+
+	survivingDelete := acknowledgeDelete("surviving-session", 204)
+	expiring, started, err := s.BeginExpiry(ctx, root.ID)
+	if err != nil || !started || expiring.State != "expiring" {
+		t.Fatalf("last confirmed delete did not reclaim promptly: root=%+v started=%t err=%v", expiring, started, err)
+	}
+	if _, _, err = s.ReserveSessionCreate(ctx, root.ID, "late-create", "", []byte(`{}`)); !errors.Is(err, ErrSessionCreateGone) {
+		t.Fatalf("create crossed expiry fence: %v", err)
+	}
+	if err = s.FinishExpiry(ctx, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"delete-parent": parentDelete.ID, "surviving-session": survivingDelete.ID} {
+		op, e := s.SessionDeleteOperation(ctx, root.ID, id)
+		if e != nil || op.ID != want || op.Status == nil {
+			t.Fatalf("redacted durable DELETE receipt for %s = %+v, %v", id, op, e)
+		}
+	}
+	if _, err = s.SessionDeleteOperation(ctx, root.ID, "unknown-delete"); err == nil {
+		t.Fatal("unknown DELETE receipt was matched")
+	}
+}
+
+func TestConfirmedDeleteWaitsForPendingCreate(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	root, err := s.Admit(ctx, "https://example.invalid/source", "pending-create")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareTestRoot(t, s, root)
+	if _, err = s.db.Exec(ctx, `INSERT INTO sessions(id,root_id,state) VALUES('deleted-session',$1,'ready'),('pending-session',$1,'creating')`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(ctx, `INSERT INTO leases(id,root_id,until_at,activity) VALUES('pending-create-lease',$1,clock_timestamp()+interval '1 hour',true)`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	op, err := s.RequestSessionDelete(ctx, root.ID, "deleted-session", "/api/session/deleted-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := s.ClaimOperation(ctx, op.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ObserveOperation(ctx, claimed, 204, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, started, e := s.BeginExpiry(ctx, root.ID); e != nil || started {
+		t.Fatalf("pending create was reclaimed: started=%t err=%v", started, e)
+	}
+	if _, err = s.db.Exec(ctx, `UPDATE sessions SET state='failed' WHERE id='pending-session'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, started, e := s.BeginExpiry(ctx, root.ID); e != nil || started {
+		t.Fatalf("live lease did not retain worker: started=%t err=%v", started, e)
+	}
+	if _, err = s.db.Exec(ctx, `DELETE FROM leases WHERE id='pending-create-lease'`); err != nil {
+		t.Fatal(err)
+	}
+	expiring, started, err := s.BeginExpiry(ctx, root.ID)
+	if err != nil || !started || expiring.State != "expiring" {
+		t.Fatalf("root remained after create and lease settled: root=%+v started=%t err=%v", expiring, started, err)
+	}
+}
+func TestQueuedCreateDeleteIsCanceledAndAcknowledgedLocally(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	root, err := s.Admit(ctx, "https://example.invalid/source", "queued-delete")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareTestRoot(t, s, root)
+	payload := json.RawMessage(`{"id":"ses_queued_delete","location":{"directory":"/work/root"}}`)
+	createID, _, err := s.ReserveSessionCreate(ctx, root.ID, "ses_queued_delete", "", payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteOp, err := s.RequestSessionDelete(ctx, root.ID, "ses_queued_delete", "/api/session/ses_queued_delete")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleteOp.State != "done" || deleteOp.Status == nil || *deleteOp.Status != 204 {
+		t.Fatalf("undispatched create DELETE was not safely acknowledged: %+v", deleteOp)
+	}
+	createOp, err := s.GetOperation(ctx, createID)
+	if err != nil || createOp.State != "done" {
+		t.Fatalf("queued create was not canceled: %+v err=%v", createOp, err)
+	}
+	var state string
+	if err = s.db.QueryRow(ctx, `SELECT state FROM sessions WHERE id='ses_queued_delete'`).Scan(&state); err != nil || state != "deleted" {
+		t.Fatalf("canceled session state=%q err=%v", state, err)
+	}
+	if _, started, e := s.BeginExpiry(ctx, root.ID); e != nil || !started {
+		t.Fatalf("locally confirmed last delete did not release root: started=%t err=%v", started, e)
+	}
+}
+func TestDispatchedCreateDeleteStillRequiresNativeAcknowledgement(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	root, err := s.Admit(ctx, "https://example.invalid/source", "dispatched-delete")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareTestRoot(t, s, root)
+	payload := json.RawMessage(`{"id":"ses_dispatched_delete","location":{"directory":"/work/root"}}`)
+	createID, _, err := s.ReserveSessionCreate(ctx, root.ID, "ses_dispatched_delete", "", payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.ClaimOperation(ctx, createID, "generation"); err != nil {
+		t.Fatal(err)
+	}
+	deleteOp, err := s.RequestSessionDelete(ctx, root.ID, "ses_dispatched_delete", "/api/session/ses_dispatched_delete")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleteOp.State != "queued" || deleteOp.Status != nil {
+		t.Fatalf("dispatched create was acknowledged without native DELETE: %+v", deleteOp)
+	}
+	if _, started, err := s.BeginExpiry(ctx, root.ID); err != nil || started {
+		t.Fatalf("pending native DELETE did not retain root: started=%t err=%v", started, err)
+	}
+}
 
 func TestWorktreeAdmissionSeparatesHeaderlessRequestsAndReplaysExplicitKeys(t *testing.T) {
 	s := testStore(t)
@@ -453,8 +642,15 @@ func TestWorktreeAdmissionSeparatesHeaderlessRequestsAndReplaysExplicitKeys(t *t
 	if err != nil || branch != "main" {
 		t.Fatalf("persisted branch=%q err=%v", branch, err)
 	}
+	if _, err = s.db.Exec(ctx, `UPDATE roots SET state='expiring' WHERE id=$1`, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	keyed = request
+	keyed.Key = "request-1"
+	if _, err = s.AdmitWorktree(ctx, keyed); !errors.Is(err, ErrSessionCreateGone) {
+		t.Fatalf("worktree replay crossed expiry fence: %v", err)
+	}
 }
-
 func TestConcurrentDirectSessionAdmissionReusesOneIsolatedRoot(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()

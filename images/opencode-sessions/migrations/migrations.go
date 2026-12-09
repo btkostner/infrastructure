@@ -19,7 +19,10 @@ var primaryCatalog string
 //go:embed 006_primary_catalog_projects.sql
 var primaryCatalogProjects string
 
-var Initial = initial + "\n" + durableOperations + "\n" + nativeResponses + "\n" + notificationState + "\n" + primaryCatalog + "\n" + primaryCatalogProjects
+//go:embed 007_delete_confirmed.sql
+var deleteConfirmed string
+
+var Initial = initial + "\n" + durableOperations + "\n" + nativeResponses + "\n" + notificationState + "\n" + primaryCatalog + "\n" + primaryCatalogProjects + "\n" + deleteConfirmed
 // PrimaryCatalog backfills existing worker projections and stages future catalog changes.
 var PrimaryCatalog = primaryCatalog
 

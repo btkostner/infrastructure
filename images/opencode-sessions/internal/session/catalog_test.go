@@ -209,21 +209,40 @@ func TestCatalogPendingFailureRecoversAndUnknownIDsStayUnmapped(t *testing.T) {
 
 
 func TestCatalogDeleteFailureDoesNotTombstone(t *testing.T) {
-	s:=testStore(t)
-	ctx:=context.Background()
-	root,err:=s.Admit(ctx,"source","catalog-delete-failure")
-	if err!=nil {t.Fatal(err)}
-	if _,err=s.db.Exec(ctx,`INSERT INTO sessions(id,root_id,state,projection) VALUES('catalog-delete-failure-session',$1,'ready','{"data":{"id":"catalog-delete-failure-session"}}')`,root.ID);err!=nil {t.Fatal(err)}
-	op,err:=s.RequestSessionDelete(ctx,root.ID,"catalog-delete-failure-session","/api/session/catalog-delete-failure-session")
-	if err!=nil {t.Fatal(err)}
-	claimed,err:=s.ClaimOperation(ctx,op.ID,"")
-	if err!=nil {t.Fatal(err)}
-	if err=s.ObserveOperation(ctx,claimed,400,[]byte(`{"error":"bad request"}`),"application/json");err!=nil {t.Fatal(err)}
-	_,state,deletePending,err:=s.SessionRoute(ctx,"catalog-delete-failure-session")
-	if err!=nil {t.Fatal(err)}
-	var recheck bool
-	if err=s.db.QueryRow(ctx,`SELECT catalog_recheck FROM sessions WHERE id='catalog-delete-failure-session'`).Scan(&recheck);err!=nil {t.Fatal(err)}
-	if state!="ready"||!deletePending||recheck {t.Fatalf("failed delete altered worker catalog: state=%q deletePending=%v recheck=%v",state,deletePending,recheck)}
+	s := testStore(t)
+	ctx := context.Background()
+	root, err := s.Admit(ctx, "source", "catalog-delete-failure")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(ctx, `INSERT INTO sessions(id,root_id,state,projection) VALUES('catalog-delete-failure-session',$1,'ready','{"data":{"id":"catalog-delete-failure-session"}}')`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	op, err := s.RequestSessionDelete(ctx, root.ID, "catalog-delete-failure-session", "/api/session/catalog-delete-failure-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := s.ClaimOperation(ctx, op.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ObserveOperation(ctx, claimed, 400, []byte(`{"error":"bad request"}`), "application/json"); err != nil {
+		t.Fatal(err)
+	}
+	_, state, deletePending, err := s.SessionRoute(ctx, "catalog-delete-failure-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recheck, deleteConfirmed bool
+	if err = s.db.QueryRow(ctx, `SELECT catalog_recheck FROM sessions WHERE id='catalog-delete-failure-session'`).Scan(&recheck); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.db.QueryRow(ctx, `SELECT delete_confirmed FROM roots WHERE id=$1`, root.ID).Scan(&deleteConfirmed); err != nil {
+		t.Fatal(err)
+	}
+	if state != "ready" || !deletePending || recheck || deleteConfirmed {
+		t.Fatalf("failed delete altered worker catalog: state=%q deletePending=%v recheck=%v deleteConfirmed=%v", state, deletePending, recheck, deleteConfirmed)
+	}
 }
 func TestCatalogDeleteRetiresWorkerDescendantsAndKeepsTombstones(t *testing.T) {
 	s:=testStore(t)
