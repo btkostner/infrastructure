@@ -101,7 +101,7 @@ func (s *Store) PublishPendingCatalog(ctx context.Context, limit int, publish fu
 		SELECT s.id,COALESCE(depth.level,0) AS level,(s.catalog_recheck OR s.state IN ('deleted','retired') OR r.state IN ('expiring','expired')) AS removing
 		FROM sessions s JOIN roots r ON r.id=s.root_id LEFT JOIN depth ON depth.id=s.id
 		WHERE s.catalog_due<=clock_timestamp() AND s.catalog_token IS NOT NULL
-		AND (s.catalog_recheck OR (NOT s.catalog_published AND s.state='ready' AND NOT s.delete_pending AND r.state NOT IN ('expiring','expired')
+		AND (s.catalog_recheck OR (s.state='ready' AND NOT s.delete_pending AND r.state NOT IN ('expiring','expired')
 			AND (s.parent_id IS NULL OR EXISTS(SELECT 1 FROM sessions p WHERE p.id=s.parent_id AND p.state='ready' AND p.catalog_published AND NOT p.delete_pending))))
 		AND (s.state IN ('deleted','retired') OR r.state IN ('expiring','expired') OR NOT EXISTS(
 			SELECT 1 FROM sessions c WHERE c.parent_id=s.id AND c.root_id=s.root_id AND c.catalog_token IS NOT NULL AND c.catalog_recheck AND c.catalog_due<=clock_timestamp()))

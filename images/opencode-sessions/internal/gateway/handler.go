@@ -220,10 +220,6 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request, ticketOnly bool)
 		_, _ = w.Write(projection)
 		return
 	}
-	if r.URL.Path == "/api/session/active" && r.Method == http.MethodGet && owner.ID == "" {
-		h.listActive(w, r)
-		return
-	}
 	if r.URL.Path == "/api/worktree" && r.Method == http.MethodGet && owner.ID == "" {
 		h.worktrees(w, r)
 		return
@@ -1300,8 +1296,13 @@ func (h *Handler) front(w http.ResponseWriter, r *http.Request, directory string
 	}
 	if directory != "" {
 		q := req.URL.Query()
-		q.Set("location[directory]", directory)
-		q.Del("directory")
+		if r.Method == http.MethodGet && r.URL.Path == "/api/session" {
+			q.Set("directory", directory)
+			q.Del("location[directory]")
+		} else {
+			q.Set("location[directory]", directory)
+			q.Del("directory")
+		}
 		req.URL.RawQuery = q.Encode()
 	}
 	resp, err := h.client.Do(req)

@@ -17,8 +17,10 @@ import (
 )
 
 func TestSessionCollectionListsUseNativePrimary(t *testing.T) {
-	for _, query := range []string{"?limit=500&order=desc&parentID=null", "?limit=500&order=desc&parentID=null&location%5Bdirectory%5D=%2Fdata%2Fworktrees%2Froot%2Froot"} {
-		t.Run(query, func(t *testing.T) {
+	const base = "?limit=500&order=desc&parentID=null"
+	const directory = "/data/worktrees/root/root"
+	for _, filter := range []string{"", "&directory=" + directory, "&location%5Bdirectory%5D=" + directory} {
+		t.Run(filter, func(t *testing.T) {
 			called := false
 			primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				called = true
@@ -28,12 +30,23 @@ func TestSessionCollectionListsUseNativePrimary(t *testing.T) {
 				if got := r.Header.Get("Authorization"); got != basic("opencode", "secret") {
 					t.Errorf("primary authorization = %q", got)
 				}
+				q := r.URL.Query()
+				if q.Get("limit") != "500" || q.Get("order") != "desc" || q.Get("parentID") != "null" {
+					t.Errorf("native list filters = %s", r.URL.RawQuery)
+				}
+				want := ""
+				if filter != "" {
+					want = directory
+				}
+				if q.Get("directory") != want || q.Has("location[directory]") {
+					t.Errorf("native list directory = %s, want %q", r.URL.RawQuery, want)
+				}
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"data":[{"id":"ses_owned","location":{"directory":"/data/worktrees/root/root"}}],"cursor":{}}`))
 			}))
 			defer primary.Close()
 			h := New(nil, nil, Config{FrontURL: primary.URL, FrontPassword: "secret", PilotURL: "https://pilot.example"})
-			r := httptest.NewRequest(http.MethodGet, "/api/session"+query, nil)
+			r := httptest.NewRequest(http.MethodGet, "/api/session"+base+filter, nil)
 			r.Header.Set("Authorization", basic("opencode", "secret"))
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)

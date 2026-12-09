@@ -2,6 +2,7 @@ package session
 
 import (
 	"sync"
+	"strings"
 	"context"
 	"errors"
 	"sync/atomic"
@@ -66,6 +67,26 @@ func TestCatalogPublicationSerializesConcurrentCallbacks(t *testing.T) {
 	if maximum.Load()!=1 { t.Fatalf("overlapping publication callbacks: max=%d",maximum.Load()) }
 }
 
+
+func TestCatalogRepublishesUpdatedProjectionOnce(t *testing.T) {
+	s:=testStore(t)
+	ctx:=context.Background()
+	root,err:=s.Admit(ctx,"source","catalog-refresh")
+	if err!=nil {t.Fatal(err)}
+	const id="catalog-refresh-session"
+	initial:=[]byte(`{"data":{"id":"catalog-refresh-session","title":"before"}}`)
+	if _,err=s.db.Exec(ctx,`INSERT INTO sessions(id,root_id,state,projection) VALUES($1,$2,'ready',$3)`,id,root.ID,initial);err!=nil {t.Fatal(err)}
+	var seen []string
+	callback:=func(_ context.Context,p CatalogPublication)error{seen=append(seen,string(p.Projection));return nil}
+	if err=s.PublishPendingCatalog(ctx,1,callback);err!=nil {t.Fatal(err)}
+	if len(seen)!=1||!strings.Contains(seen[0],`"title": "before"`) {t.Fatalf("initial publication=%q",seen)}
+	updated:=[]byte(`{"data":{"id":"catalog-refresh-session","title":"after"}}`)
+	if err=s.RefreshSessionProjection(ctx,root.ID,id,updated);err!=nil {t.Fatal(err)}
+	if err=s.PublishPendingCatalog(ctx,1,callback);err!=nil {t.Fatal(err)}
+	if len(seen)!=2||!strings.Contains(seen[1],`"title": "after"`) {t.Fatalf("updated publication=%q",seen)}
+	if err=s.PublishPendingCatalog(ctx,1,callback);err!=nil {t.Fatal(err)}
+	if len(seen)!=2 {t.Fatalf("unchanged projection repeated publication: %q",seen)}
+}
 func TestCatalogPendingFailureRecoversAndUnknownIDsStayUnmapped(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()
