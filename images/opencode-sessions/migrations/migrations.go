@@ -13,7 +13,10 @@ var nativeResponses string
 
 //go:embed 004_notifications.sql
 var notificationState string
+//go:embed 005_primary_catalog.sql
+var primaryCatalog string
 
-// Initial creates the coordinator's projection and lifecycle schema, then upgrades it.
+var Initial = initial + "\n" + durableOperations + "\n" + nativeResponses + "\n" + notificationState + "\n" + primaryCatalog
+// PrimaryCatalog backfills existing worker projections and stages future catalog changes.
+var PrimaryCatalog = primaryCatalog
 
-var Initial = initial + "\n" + durableOperations + "\n" + nativeResponses + "\n" + notificationState

@@ -113,6 +113,7 @@ func run(ctx context.Context) error {
 	go func() { errCh <- httpServer.ListenAndServe() }()
 	go func() { errCh <- scaler.Run(ctx) }()
 	go func() { errCh <- reconciler.Run(ctx) }()
+	go handler.RunPrimaryCatalog(ctx)
 	select {
 	case <-ctx.Done():
 		shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)

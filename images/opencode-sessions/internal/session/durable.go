@@ -242,6 +242,11 @@ func (s *Store) recordNativeResult(ctx context.Context, op Operation, state stri
 	if tag.RowsAffected() != 1 {
 		return errors.New("stale operation acknowledgement")
 	}
+	if op.Kind == "delete" && (status >= 200 && status < 300 || status == 404) {
+		if err = retireCatalogTree(ctx, tx, rootID, op.Subject); err != nil {
+			return err
+		}
+	}
 	if _, err = tx.Exec(ctx, `UPDATE roots SET idle_since=NULL,activity_version=activity_version+1 WHERE id=$1`, rootID); err != nil {
 		return err
 	}

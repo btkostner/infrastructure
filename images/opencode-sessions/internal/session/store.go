@@ -191,10 +191,7 @@ func (s *Store) Observe(ctx context.Context, op Operation, status int, result js
 		return errors.New("stale operation observation")
 	}
 	if kind == "delete" && state == "done" {
-		if _, e = tx.Exec(ctx, `UPDATE sessions SET state='deleted',delete_pending=false WHERE id=$1 AND root_id=$2`, subject, rootID); e != nil {
-			return e
-		}
-		if _, e = tx.Exec(ctx, `UPDATE root_heads SET state='retired' WHERE root_id=$1 AND session_id=$2`, rootID, subject); e != nil {
+		if e = retireCatalogTree(ctx, tx, rootID, subject); e != nil {
 			return e
 		}
 	}
