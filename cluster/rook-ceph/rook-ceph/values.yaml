@@ -1,4 +1,5 @@
 csi:
+  createCsiOperatorResources: true
   topology:
     domainLabels:
       - kubernetes.io/hostname
