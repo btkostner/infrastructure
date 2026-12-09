@@ -21,11 +21,11 @@ type SessionProjection struct {
 	Projection           json.RawMessage
 }
 
-const operationColumns = `id,root_id,kind,subject,payload,state,attempt,generation,lease_until,COALESCE(request_key,''),native_id,method,path,content_type,body,status,result`
+const operationColumns = `id,root_id,kind,subject,payload,state,attempt,generation,lease_until,COALESCE(request_key,''),native_id,method,path,content_type,body,status,result,result_content_type`
 
 func scanOperation(row pgx.Row) (Operation, error) {
 	var op Operation
-	err := row.Scan(&op.ID, &op.RootID, &op.Kind, &op.Subject, &op.Payload, &op.State, &op.Attempt, &op.Generation, &op.LeaseUntil, &op.RequestKey, &op.NativeID, &op.Method, &op.Path, &op.ContentType, &op.Body, &op.Status, &op.Result)
+	err := row.Scan(&op.ID, &op.RootID, &op.Kind, &op.Subject, &op.Payload, &op.State, &op.Attempt, &op.Generation, &op.LeaseUntil, &op.RequestKey, &op.NativeID, &op.Method, &op.Path, &op.ContentType, &op.Body, &op.Status, &op.Result, &op.ResultContentType)
 	return op, err
 }
 
@@ -95,8 +95,16 @@ func (s *Store) FailWorktree(ctx context.Context, rootID string) error {
 // EnqueueMutation durably records the exact native request before any worker lookup.
 // The root lock serializes it with expiry and makes retry identity transactional.
 func (s *Store) EnqueueMutation(ctx context.Context, rootID string, m Mutation) (Operation, error) {
-	if m.Key == "" || m.Method == "" || m.Path == "" {
-		return Operation{}, errors.New("mutation key, method, and path are required")
+	if m.Method == "" || m.Path == "" {
+		return Operation{}, errors.New("mutation method and path are required")
+	}
+	keyed := m.Key != ""
+	if !keyed {
+		var err error
+		m.Key, err = randomID()
+		if err != nil {
+			return Operation{}, err
+		}
 	}
 	if m.Kind == "" {
 		m.Kind = "mutation"
@@ -114,14 +122,25 @@ func (s *Store) EnqueueMutation(ctx context.Context, rootID string, m Mutation) 
 	if err = tx.QueryRow(ctx, `SELECT state FROM roots WHERE id=$1 FOR UPDATE`, rootID).Scan(&state); err != nil {
 		return Operation{}, err
 	}
-	if state != "active" {
+	if state != "active" && state != "parked" && state != "suspending" {
 		return Operation{}, fmt.Errorf("session root is fenced in %s", state)
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,request_key,native_id,method,path,content_type,body,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(root_id,request_key) WHERE request_key IS NOT NULL DO NOTHING`, id, rootID, m.Kind, m.Subject, m.Key, m.NativeID, m.Method, m.Path, m.ContentType, m.Body, json.RawMessage(`{}`))
+	if keyed {
+		_, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,request_key,native_id,method,path,content_type,body,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING`, id, rootID, m.Kind, m.Subject, m.Key, m.NativeID, m.Method, m.Path, m.ContentType, m.Body, json.RawMessage(`{}`))
+	} else {
+		_, err = tx.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,native_id,method,path,content_type,body,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, id, rootID, m.Kind, m.Subject, m.NativeID, m.Method, m.Path, m.ContentType, m.Body, json.RawMessage(`{}`))
+	}
 	if err != nil {
 		return Operation{}, err
 	}
-	op, err := scanOperation(tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE root_id=$1 AND request_key=$2 FOR UPDATE`, rootID, m.Key))
+	var op Operation
+	if m.Kind == "prompt" {
+		op, err = scanOperation(tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE root_id=$1 AND kind='prompt' AND native_id=$2 FOR UPDATE`, rootID, m.NativeID))
+	} else if keyed {
+		op, err = scanOperation(tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE root_id=$1 AND request_key=$2 FOR UPDATE`, rootID, m.Key))
+	} else {
+		op, err = scanOperation(tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE id=$1 FOR UPDATE`, id))
+	}
 	if err != nil {
 		return Operation{}, err
 	}
@@ -136,6 +155,7 @@ func (s *Store) EnqueueMutation(ctx context.Context, rootID string, m Mutation) 
 	}
 	return op, nil
 }
+
 
 func (s *Store) GetOperation(ctx context.Context, id string) (Operation, error) {
 	return scanOperation(s.db.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE id=$1`, id))
@@ -193,7 +213,17 @@ func (s *Store) PendingOperations(ctx context.Context, rootID string) ([]Operati
 	return out, rows.Err()
 }
 
-func (s *Store) AcceptOperation(ctx context.Context, op Operation, status int, result json.RawMessage) error {
+func (s *Store) AcceptOperation(ctx context.Context, op Operation, status int, result []byte, contentType string) error {
+	return s.recordNativeResult(ctx, op, "accepted", status, result, contentType)
+}
+
+func (s *Store) ObserveOperation(ctx context.Context, op Operation, status int, result []byte, contentType string) error {
+	return s.recordNativeResult(ctx, op, "done", status, result, contentType)
+}
+
+
+
+func (s *Store) recordNativeResult(ctx context.Context, op Operation, state string, status int, result []byte, contentType string) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -206,12 +236,35 @@ func (s *Store) AcceptOperation(ctx context.Context, op Operation, status int, r
 	if err = tx.QueryRow(ctx, `SELECT id FROM roots WHERE id=$1 FOR UPDATE`, rootID).Scan(&rootID); err != nil {
 		return err
 	}
-	tag, err := tx.Exec(ctx, `UPDATE operations SET state='accepted',status=$4,result=$5,lease_until=NULL WHERE id=$1 AND attempt=$2 AND generation=$3 AND state='running'`, op.ID, op.Attempt, op.Generation, status, result)
+	tag, err := tx.Exec(ctx, `UPDATE operations SET state=$4,status=$5,result=$6,result_content_type=$7,lease_until=NULL WHERE id=$1 AND attempt=$2 AND generation=$3 AND state='running'`, op.ID, op.Attempt, op.Generation, state, status, result, contentType)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() != 1 {
 		return errors.New("stale operation acknowledgement")
+	}
+	if _, err = tx.Exec(ctx, `UPDATE roots SET idle_since=NULL,activity_version=activity_version+1 WHERE id=$1`, rootID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) SettleAcceptedPrompt(ctx context.Context, rootID, nativeID string) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var id string
+	err = tx.QueryRow(ctx, `SELECT id FROM operations WHERE root_id=$1 AND kind='prompt' AND native_id=$2 AND state='accepted' FOR UPDATE`, rootID, nativeID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE operations SET state='done' WHERE id=$1 AND state='accepted'`, id); err != nil {
+		return err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE roots SET idle_since=NULL,activity_version=activity_version+1 WHERE id=$1`, rootID); err != nil {
 		return err
@@ -240,7 +293,7 @@ func (s *Store) RecordActivity(ctx context.Context, rootID, generation string, v
 		return errors.New("stale native activity observation")
 	}
 	var ops, leases int
-	if err = tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM operations WHERE root_id=$1 AND state IN ('queued','running','accepted','uncertain')),(SELECT count(*) FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity)`, rootID).Scan(&ops, &leases); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM operations WHERE root_id=$1 AND state IN ('queued','running','uncertain')),(SELECT count(*) FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity)`, rootID).Scan(&ops, &leases); err != nil {
 		return err
 	}
 	if !busy && (ops > 0 || leases > 0) {

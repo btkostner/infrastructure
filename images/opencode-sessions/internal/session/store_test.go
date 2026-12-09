@@ -241,6 +241,90 @@ func TestMutationReservationIsIdempotentAndFencesStaleActivity(t *testing.T) {
 		t.Fatalf("pending durable payload=%+v, err=%v", ops, err)
 	}
 }
+func TestHeaderlessModelMutationGetsDistinctDurableOperations(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	root, err := s.Admit(ctx, "https://example.invalid/source", "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareTestRoot(t, s, root)
+	m := Mutation{Kind: "mutation", Subject: "ses_model", Method: "POST", Path: "/api/session/ses_model/model", ContentType: "application/json", Body: []byte(`{"model":{"id":"big-pickle","providerID":"opencode"}}`)}
+	first, err := s.EnqueueMutation(ctx, root.ID, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := s.EnqueueMutation(ctx, root.ID, m)
+	if err != nil || retry.ID == first.ID {
+		t.Fatalf("headerless model operations collapsed: first=%q retry=%q err=%v", first.ID, retry.ID, err)
+	}
+}
+
+func TestPromptAdmissionWakesParkedRootAndStoresEmptyNativeResponse(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	root, err := s.Admit(ctx, "https://example.invalid/source", "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareTestRoot(t, s, root)
+	if _, err = s.db.Exec(ctx, `UPDATE roots SET state='parked',claim_uid='claim-1',sandbox_uid='sandbox-1' WHERE id=$1`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	op, err := s.EnqueueMutation(ctx, root.ID, Mutation{Key: "msg_native", Kind: "prompt", Subject: "ses_one", NativeID: "msg_native", Method: "POST", Path: "/api/session/ses_one/prompt", ContentType: "application/json", Body: []byte(`{"id":"msg_native","text":"hello"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflict := Mutation{Key: "different-key", Kind: "prompt", Subject: "ses_one", NativeID: "msg_native", Method: "POST", Path: "/api/session/ses_one/prompt", ContentType: "application/json", Body: []byte(`{"id":"msg_native","text":"changed"}`)}
+	if _, err = s.EnqueueMutation(ctx, root.ID, conflict); !errors.Is(err, ErrMutationConflict) {
+		t.Fatalf("native message ID with changed prompt returned %v", err)
+	}
+	if err = s.Wake(ctx, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	root, err = s.Root(ctx, root.ID)
+	if err != nil || root.State != "active" {
+		t.Fatalf("prompt did not wake parked root: root=%+v err=%v", root, err)
+	}
+	if err = s.AdoptWorker(ctx, root, "sandbox-2", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := s.ClaimOperation(ctx, op.ID, "generation-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.AcceptOperation(ctx, claimed, 204, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := s.GetOperation(ctx, op.ID)
+	if err != nil || saved.Status == nil || *saved.Status != 204 || saved.ResultContentType != "" || len(saved.Result) != 0 || saved.State != "accepted" {
+		t.Fatalf("empty 204 was not stored faithfully: op=%+v err=%v", saved, err)
+	}
+	if err = s.SettleAcceptedPrompt(ctx, root.ID, "msg_native"); err != nil {
+		t.Fatal(err)
+	}
+	busy, err := s.Demand(ctx, root.ID)
+	if err != nil || busy {
+		t.Fatalf("settled prompt retained durable demand: busy=%v err=%v", busy, err)
+	}
+	model := Mutation{Kind: "mutation", Subject: "ses_one", Method: "POST", Path: "/api/session/ses_one/model", ContentType: "application/json", Body: []byte(`{"model":{"id":"missing","providerID":"opencode"}}`)}
+	modelOp, err := s.EnqueueMutation(ctx, root.ID, model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modelOp, err = s.ClaimOperation(ctx, modelOp.ID, "generation-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := []byte("invalid model")
+	if err = s.ObserveOperation(ctx, modelOp, 400, response, "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	saved, err = s.GetOperation(ctx, modelOp.ID)
+	if err != nil || saved.State != "done" || saved.Status == nil || *saved.Status != 400 || saved.ResultContentType != "text/plain" || string(saved.Result) != string(response) {
+		t.Fatalf("non-JSON native response was not stored faithfully: op=%+v err=%v", saved, err)
+	}
+}
 
 func TestDeleteIntentRemainsRoutableUntilNativeConfirmation(t *testing.T) {
 	s := testStore(t)

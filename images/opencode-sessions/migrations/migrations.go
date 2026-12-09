@@ -8,5 +8,8 @@ var initial string
 //go:embed 002_durable_operations.sql
 var durableOperations string
 
+//go:embed 003_native_responses.sql
+var nativeResponses string
+
 // Initial creates the coordinator's projection and lifecycle schema, then upgrades it.
-var Initial = initial + "\n" + durableOperations
+var Initial = initial + "\n" + durableOperations + "\n" + nativeResponses

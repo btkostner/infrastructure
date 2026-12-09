@@ -118,24 +118,35 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 		kind, subject := "mutation", ""
 		if len(m) > 1 { subject = m[1] }
-		if strings.HasSuffix(r.URL.Path, "/prompt") { kind = "prompt"; if key == "" { key = nativeID }; if nativeID == "" { http.Error(w, "prompt mutation requires a native message ID", 400); return } }
+		if strings.HasSuffix(r.URL.Path, "/prompt") {
+			kind = "prompt"
+			if nativeID == "" { http.Error(w, "prompt mutation requires a native message ID", 400); return }
+			if key == "" { key = nativeID }
+		}
 		if strings.HasSuffix(r.URL.Path, "/fork") { kind = "fork" }
-		if key == "" { http.Error(w, "Idempotency-Key is required for native mutations", 400); return }
 		op, e := h.store.EnqueueMutation(r.Context(), owner.ID, session.Mutation{Key:key, Kind:kind, Subject:subject, NativeID:nativeID, Method:r.Method, Path:r.URL.RequestURI(), ContentType:r.Header.Get("Content-Type"), Body:body})
 		if e != nil { http.Error(w, e.Error(), http.StatusConflict); return }
 		mutation = &op
 	}
-	if mutation != nil && mutation.Kind == "delete" {
+	if mutation != nil {
 		if err := h.store.Wake(r.Context(), owner.ID); err != nil { http.Error(w, err.Error(), http.StatusConflict); return }
-		op, e := h.waitOperation(r.Context(), mutation.ID)
-		if e != nil { http.Error(w, "session deletion is pending", http.StatusServiceUnavailable); return }
-		if op.Status == nil || (*op.Status < 200 || *op.Status >= 300) && *op.Status != http.StatusNotFound { http.Error(w, "native session deletion failed", http.StatusBadGateway); return }
-		w.WriteHeader(http.StatusNoContent); return
+		if mutation.Kind == "delete" {
+			op, e := h.waitOperation(r.Context(), mutation.ID)
+			if e != nil { http.Error(w, "session deletion is pending", http.StatusServiceUnavailable); return }
+			if op.Status == nil || (*op.Status < 200 || *op.Status >= 300) && *op.Status != http.StatusNotFound { http.Error(w, "native session deletion failed", http.StatusBadGateway); return }
+			w.WriteHeader(http.StatusNoContent); return
+		}
 	}
-	if err := h.store.Wake(r.Context(), owner.ID); err != nil { http.Error(w, err.Error(), http.StatusConflict); return }
 	current, err := h.store.Root(r.Context(), owner.ID)
 	if err != nil { http.Error(w, err.Error(), http.StatusServiceUnavailable); return }
-	ip, _, _, generation, err := h.bridge.ResolveReadyWorker(r.Context(), current)
+	var ip, generation string
+	if shouldWakeWorker(r.Method) {
+		ip, generation, err = h.waitReadyWorker(r.Context(), owner.ID)
+		if err != nil { http.Error(w, "owned worker was not durably adopted before the request deadline", http.StatusServiceUnavailable); return }
+		current, err = h.store.Root(r.Context(), owner.ID)
+	} else {
+		ip, _, _, generation, err = h.bridge.ResolveReadyWorker(r.Context(), current)
+	}
 	if err != nil { http.Error(w, "owned worker unavailable", http.StatusServiceUnavailable); return }
 	if resourceGeneration != "" && resourceGeneration != generation { http.Error(w, "resource generation fenced", http.StatusConflict); return }
 	if !generationMatches(current.Generation, generation) { http.Error(w, "worker generation fenced", http.StatusConflict); return }
@@ -148,7 +159,7 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request) {
 		if e != nil { http.Error(w, "native mutation is pending", http.StatusServiceUnavailable); return }
 		status := http.StatusNoContent
 		if op.Status != nil { status = *op.Status }
-		if len(op.Result) > 0 { w.Header().Set("Content-Type", "application/json") }
+		if op.ResultContentType != "" { w.Header().Set("Content-Type", op.ResultContentType) }
 		w.WriteHeader(status)
 		if len(op.Result) > 0 { _, _ = w.Write(op.Result) }
 		return
@@ -291,6 +302,28 @@ func worktreeBranchRef(branch string) string {
 }
 
 
+func (h *Handler) waitReadyWorker(ctx context.Context, rootID string) (string, string, error) {
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		current, err := h.store.Root(ctx, rootID)
+		if err != nil {
+			return "", "", err
+		}
+		if current.State == "active" && current.Generation != "" {
+			ip, _, _, generation, err := h.bridge.ResolveReadyWorker(ctx, current)
+			if err == nil && generation == current.Generation {
+				return ip, generation, nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 func (h *Handler) ReconcileWork(ctx context.Context, root session.Root) error {
 	if root.Phase != "prepared" || root.State != "active" { return nil }
 	ip, _, _, generation, err := h.bridge.ResolveReadyWorker(ctx, root)
@@ -301,24 +334,36 @@ func (h *Handler) ReconcileWork(ctx context.Context, root session.Root) error {
 	if err != nil { return err }
 	for _, op := range ops {
 		if err := ctx.Err(); err != nil { return err }
-		if op.State == "uncertain" || op.State == "accepted" { continue }
+		if op.State == "uncertain" { continue }
+		if op.State == "accepted" {
+			if op.Kind == "prompt" {
+				resp, e := h.native(ctx, ip, http.MethodGet, "/api/session/"+url.PathEscape(op.Subject)+"/message/"+url.PathEscape(op.NativeID), nil, root.ID, generation, password)
+				if e != nil { continue }
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					if err = h.store.SettleAcceptedPrompt(ctx, root.ID, op.NativeID); err != nil { return err }
+				}
+			}
+			continue
+		}
 		claimed, err := h.store.ClaimOperation(ctx, op.ID, generation)
 		if err != nil { continue }
 		resp, err := h.nativeRequest(ctx, ip, claimed.Method, claimed.Path, claimed.Body, claimed.ContentType, root.ID, generation, password)
 		if err != nil { _ = h.store.MarkUncertain(ctx, claimed); continue }
-		body, readErr := io.ReadAll(resp.Body); resp.Body.Close()
+		body, readErr := io.ReadAll(resp.Body); contentType := resp.Header.Get("Content-Type"); status := resp.StatusCode; resp.Body.Close()
 		if readErr != nil { _ = h.store.MarkUncertain(ctx, claimed); continue }
-		if claimed.Kind == "create" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if claimed.Kind == "create" && status >= 200 && status < 300 {
 			var result struct { Data struct { ID string `json:"id"`; ParentID string `json:"parentID"`; Location struct { Directory string `json:"directory"` } `json:"location"` } `json:"data"` }
 			if json.Unmarshal(body, &result) != nil || result.Data.ID != claimed.Subject || result.Data.Location.Directory == "" {
 				_ = h.store.MarkUncertain(ctx, claimed)
 				continue
 			}
 			if err = h.store.Bind(ctx, root.ID, result.Data.ID, result.Data.ParentID, result.Data.Location.Directory, body); err != nil { return err }
-			if err = h.store.CompleteCreate(ctx, root.ID, result.Data.ID, resp.StatusCode); err != nil { return err }
+			if err = h.store.CompleteCreate(ctx, root.ID, result.Data.ID, status); err != nil { return err }
 			continue
 		}
-		if claimed.Kind == "fork" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if claimed.Kind == "fork" && status >= 200 && status < 300 {
 			var result struct { Data struct { ID string `json:"id"`; ParentID string `json:"parentID"` } `json:"data"` }
 			if json.Unmarshal(body, &result) != nil || result.Data.ID == "" || result.Data.ParentID != claimed.Subject {
 				_ = h.store.MarkUncertain(ctx, claimed)
@@ -326,7 +371,7 @@ func (h *Handler) ReconcileWork(ctx context.Context, root session.Root) error {
 			}
 			if err = h.store.BindFork(ctx, root.ID, result.Data.ID, result.Data.ParentID, body); err != nil { return err }
 		}
-		if claimed.Kind == "mutation" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if claimed.Kind == "mutation" && status >= 200 && status < 300 {
 			if err = h.rememberCreatedResource(ctx, root.ID, generation, claimed.Path, body); err != nil { return err }
 			if claimed.Method == http.MethodPatch {
 				if match := sessionPath.FindStringSubmatch(claimed.Path); len(match) > 1 {
@@ -338,7 +383,7 @@ func (h *Handler) ReconcileWork(ctx context.Context, root session.Root) error {
 				}
 			}
 		}
-		if claimed.Kind == "prompt" && resp.StatusCode >= 200 && resp.StatusCode < 300 { err = h.store.AcceptOperation(ctx, claimed, resp.StatusCode, body) } else { err = h.store.Observe(ctx, claimed, resp.StatusCode, body) }
+		if claimed.Kind == "prompt" && status >= 200 && status < 300 { err = h.store.AcceptOperation(ctx, claimed, status, body, contentType) } else { err = h.store.ObserveOperation(ctx, claimed, status, body, contentType) }
 		if err != nil { return err }
 	}
 	version, err := h.store.ActivityVersion(ctx, root.ID, generation)
@@ -669,6 +714,7 @@ func (h *Handler) validSession(token string) bool {
 	expected, err := base64.RawURLEncoding.DecodeString(parts[1])
 	return err == nil && hmac.Equal(mac.Sum(nil), expected)
 }
+func shouldWakeWorker(method string) bool { return !isReadOnlyMethod(method) }
 func unauthorized(w http.ResponseWriter, r *http.Request) { w.Header().Set("Content-Type", "application/json"); if r.Header.Get("Sec-Fetch-Mode") == "" || r.Header.Get("Sec-Fetch-Mode") == "navigate" { w.Header().Set("WWW-Authenticate", `Basic realm="Secure Area"`) }; w.WriteHeader(401); _, _ = io.WriteString(w, `{"_tag":"UnauthorizedError","message":"Authentication required"}`) }
 func isPairingRedemption(r *http.Request) bool { return r.Method == http.MethodGet && regexp.MustCompile(`^/auth/connect/[^/]+$`).MatchString(r.URL.Path) }
 func validRoutePath(u *url.URL) bool { _, err := url.ParseQuery(u.RawQuery); return err == nil && !strings.Contains(u.Path, "\\") }

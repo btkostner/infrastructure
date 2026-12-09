@@ -20,12 +20,11 @@ type Root struct {
 }
 type Operation struct {
 	ID, RootID, Kind, Subject, State, Attempt, Generation string
-	RequestKey, NativeID, Method, Path, ContentType       string
-	Payload                                               json.RawMessage
-	Body                                                  []byte
-	Status                                                *int
-	Result                                                json.RawMessage
-	LeaseUntil                                            *time.Time
+	RequestKey, NativeID, Method, Path, ContentType, ResultContentType string
+	Payload json.RawMessage
+	Body, Result []byte
+	Status *int
+	LeaseUntil *time.Time
 }
 
 func New(db *pgxpool.Pool) *Store { return &Store{db: db} }
@@ -123,7 +122,7 @@ func (s *Store) ClaimNext(ctx context.Context, rootID, generation string) (Opera
 		return Operation{}, pgx.ErrNoRows
 	}
 	var op Operation
-	e = tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE root_id=$1 AND state='queued' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`, rootID).Scan(&op.ID, &op.RootID, &op.Kind, &op.Subject, &op.Payload, &op.State, &op.Attempt, &op.Generation, &op.LeaseUntil, &op.RequestKey, &op.NativeID, &op.Method, &op.Path, &op.ContentType, &op.Body, &op.Status, &op.Result)
+	e = tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE root_id=$1 AND state='queued' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`, rootID).Scan(&op.ID, &op.RootID, &op.Kind, &op.Subject, &op.Payload, &op.State, &op.Attempt, &op.Generation, &op.LeaseUntil, &op.RequestKey, &op.NativeID, &op.Method, &op.Path, &op.ContentType, &op.Body, &op.Status, &op.Result, &op.ResultContentType)
 	if e != nil {
 		return Operation{}, e
 	}
@@ -352,7 +351,7 @@ func (s *Store) RootByResourceName(ctx context.Context, name string) (Root, erro
 
 func (s *Store) Demand(ctx context.Context, rootID string) (bool, error) {
 	var busy bool
-	err := s.db.QueryRow(ctx, `SELECT ((SELECT count(*) FROM operations WHERE root_id=$1 AND state IN ('queued','running','accepted','uncertain')) + (SELECT count(*) FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) > 0) OR (r.state='active' AND r.native_busy) FROM roots r WHERE r.id=$1`, rootID).Scan(&busy)
+	err := s.db.QueryRow(ctx, `SELECT ((SELECT count(*) FROM operations WHERE root_id=$1 AND state IN ('queued','running','uncertain')) + (SELECT count(*) FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) > 0) OR (r.state='active' AND r.native_busy) FROM roots r WHERE r.id=$1`, rootID).Scan(&busy)
 	return busy, err
 }
 func (s *Store) IdleSince(ctx context.Context, rootID string) (*time.Time, error) {
@@ -375,7 +374,7 @@ func (s *Store) BeginSuspend(ctx context.Context, rootID string) (bool, error) {
 		return false, nil
 	}
 	var busy bool
-	e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','accepted','uncertain')) OR EXISTS(SELECT 1 FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) OR native_busy OR observed_at IS NULL OR observed_at < clock_timestamp()-interval '30 seconds' FROM roots WHERE id=$1`, rootID).Scan(&busy)
+	e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','uncertain')) OR EXISTS(SELECT 1 FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) OR native_busy OR observed_at IS NULL OR observed_at < clock_timestamp()-interval '30 seconds' FROM roots WHERE id=$1`, rootID).Scan(&busy)
 	if e != nil {
 		return false, e
 	}
@@ -472,7 +471,7 @@ func (s *Store) BeginExpiry(ctx context.Context, rootID string) (Root, bool, err
 			return r, false, nil
 		}
 		var busy bool
-		e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','accepted','uncertain')) OR EXISTS(SELECT 1 FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) OR native_busy FROM roots WHERE id=$1`, rootID).Scan(&busy)
+		e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE root_id=$1 AND state IN ('queued','running','uncertain')) OR EXISTS(SELECT 1 FROM leases WHERE root_id=$1 AND until_at>clock_timestamp() AND activity) OR native_busy FROM roots WHERE id=$1`, rootID).Scan(&busy)
 		if e != nil || busy {
 			return r, false, e
 		}

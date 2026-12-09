@@ -203,4 +203,14 @@ func TestNativeWorktreeAdmissionWithoutIdempotencyHeader(t *testing.T) {
 		t.Fatalf("admitted %d roots; want two independent stock reservations and one keyed reservation", len(roots))
 	}
 }
+func TestPassiveNativeRequestsDoNotWakeParkedWorkers(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
+		if shouldWakeWorker(method) {
+			t.Errorf("%s request would wake a parked worker", method)
+		}
+	}
+	if !shouldWakeWorker(http.MethodPost) {
+		t.Fatal("native mutation did not request worker activation")
+	}
+}
 
