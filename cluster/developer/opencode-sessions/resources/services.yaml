@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: opencode-coordinator
+  labels:
+    app: opencode-coordinator
+spec:
+  selector:
+    app: opencode-coordinator
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+    - name: grpc
+      port: 9090
+      targetPort: grpc
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opencode-pilot-front
+  labels:
+    app: opencode-pilot-front
+spec:
+  selector:
+    app: opencode-pilot-front
+  ports:
+    - name: http
+      port: 4096
+      targetPort: http
+      protocol: TCP

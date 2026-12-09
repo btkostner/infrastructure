@@ -1,0 +1,11 @@
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: opencode-worker
+spec:
+  replicas: 0
+  readinessGracePeriodSeconds: 120
+  updateStrategy:
+    type: OnReplenish
+  sandboxTemplateRef:
+    name: opencode-worker

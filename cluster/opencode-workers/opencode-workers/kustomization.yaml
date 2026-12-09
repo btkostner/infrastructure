@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+metadata:
+  name: opencode-workers
+namespace: opencode-workers
+resources:
+  - resources/database.yaml
+  - resources/session-scale-crd.yaml
+  - resources/sandbox-template.yaml
+  - resources/sandbox-warm-pool.yaml
+  - resources/coordinator-rbac.yaml
+  - resources/network-policy.yaml

@@ -1,0 +1,101 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: opencode-coordinator
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opencode-coordinator
+  labels:
+    app: opencode-coordinator
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: opencode-coordinator
+  template:
+    metadata:
+      labels:
+        app: opencode-coordinator
+    spec:
+      serviceAccountName: opencode-coordinator
+      automountServiceAccountToken: true
+      securityContext:
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: coordinator
+          image: ghcr.io/btkostner/opencode-sessions-coordinator:sha-dada5454298b5c26901c4d7f6481dc7f26adcf6e
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: grpc
+              containerPort: 9090
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-pilot-secrets
+                  key: database_url
+            - name: OPENCODE_FRONT_URL
+              value: http://opencode-pilot-front.developer.svc.cluster.local:4096
+            - name: OPENCODE_FRONT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-pilot-secrets
+                  key: front_password
+            - name: OPENCODE_WORKER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-pilot-secrets
+                  key: worker_master_password
+            - name: OPENCODE_PILOT_URL
+              value: https://opencode-pilot.btkostner.network
+            - name: OPENCODE_PROJECTS_JSON
+              valueFrom:
+                configMapKeyRef:
+                  name: opencode-pilot-config
+                  key: projects.json
+            - name: OPENCODE_WORKER_NAMESPACE
+              value: opencode-workers
+            - name: OPENCODE_SANDBOX_TEMPLATE
+              value: opencode-worker

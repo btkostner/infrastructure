@@ -1,0 +1,113 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opencode-pilot-front
+  labels:
+    app: opencode-pilot-front
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: opencode-pilot-front
+  template:
+    metadata:
+      labels:
+        app: opencode-pilot-front
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: seed-catalog
+          image: ghcr.io/btkostner/opencode:2.4.5
+          imagePullPolicy: Always
+          command:
+            - sh
+            - -ec
+            - git clone --depth 1 https://github.com/btkostner/infrastructure.git /workspace/project
+          securityContext:
+            runAsUser: 1001
+            runAsGroup: 1001
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+      containers:
+        - name: front
+          image: ghcr.io/btkostner/opencode:2.4.5
+          imagePullPolicy: Always
+          workingDir: /workspace/project
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: http
+              containerPort: 4096
+              protocol: TCP
+          startupProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - 'exec curl -fsS --max-time 2 --user "opencode:$OPENCODE_PASSWORD" http://127.0.0.1:4096/api/info'
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - 'exec curl -fsS --max-time 2 --user "opencode:$OPENCODE_PASSWORD" http://127.0.0.1:4096/api/info'
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - 'exec curl -fsS --max-time 2 --user "opencode:$OPENCODE_PASSWORD" http://127.0.0.1:4096/api/info'
+            periodSeconds: 30
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+          env:
+            - name: HOME
+              value: /workspace
+            - name: XDG_CONFIG_HOME
+              value: /workspace/.config
+            - name: XDG_DATA_HOME
+              value: /workspace/.local/share
+            - name: XDG_STATE_HOME
+              value: /workspace/.local/state
+            - name: OPENCODE_DISABLE_AUTOUPDATE
+              value: "true"
+            - name: OPENCODE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-pilot-secrets
+                  key: front_password
+            - name: OPENCODE_CONFIG_CONTENT
+              value: '{"$schema":"https://opencode.ai/config.json","provider":{},"mcp":{}}'
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+      volumes:
+        - name: workspace
+          emptyDir: {}
