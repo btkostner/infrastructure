@@ -23,10 +23,10 @@ import (
 )
 
 const (
-	Username             = "worker"
-	Port                 = "4097"
-	GenerationHeader     = "X-OpenCode-Worker-Generation"
-	TrustedHostHeader    = "X-OpenCode-Trusted-Host"
+	Username            = "worker"
+	Port                = "4097"
+	GenerationHeader    = "X-OpenCode-Worker-Generation"
+	TrustedHostHeader   = "X-OpenCode-Trusted-Host"
 )
 
 func Secret(master, rootID string) string {
@@ -36,10 +36,8 @@ func Secret(master, rootID string) string {
 }
 
 type Init struct {
-	ID         string `json:"id"`
-	Source     string `json:"source"`
-	Directory  string `json:"directory,omitempty"`
-	ResumeOnly bool   `json:"resumeOnly,omitempty"`
+	ID     string `json:"id"`
+	Source string `json:"source"`
 }
 
 type nativeProcess struct {
@@ -50,18 +48,20 @@ type nativeProcess struct {
 }
 
 type Server struct {
-	id, password, bindIP, data string
-	target                     *url.URL
-	transport                  *http.Transport
-	initMu                     sync.Mutex
-	mu                         sync.RWMutex
-	process                    *nativeProcess
+	id, source, password string
+	bindIP, data         string
+	binding              *bindingVerifier
+	target               *url.URL
+	transport            *http.Transport
+	initMu               sync.Mutex
+	mu                   sync.RWMutex
+	process              *nativeProcess
 }
 
 func New() *Server {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	return &Server{
+	s := &Server{
 		id:        os.Getenv("OPENCODE_WORKER_ID"),
 		password:  os.Getenv("OPENCODE_PASSWORD"),
 		bindIP:    os.Getenv("OPENCODE_WORKER_BIND_IP"),
@@ -69,12 +69,25 @@ func New() *Server {
 		target:    &url.URL{Scheme: "http", Host: "127.0.0.1:4096"},
 		transport: transport,
 	}
+	if s.id == "" && s.password == "" {
+		s.binding = newBindingVerifier(os.Getenv("OPENCODE_WORKER_POD_UID"), os.Getenv("OPENCODE_WORKER_BIND_PUBLIC_KEY"))
+		s.loadBinding()
+	}
+	return s
 }
 
 func (s *Server) Run(ctx context.Context) error {
-	ip, err := netip.ParseAddr(s.bindIP)
-	if err != nil || ip.IsUnspecified() || ip.IsLoopback() {
-		return errors.New("OPENCODE_WORKER_BIND_IP must be a non-loopback Pod IP")
+	if s.binding != nil {
+		s.bindIP = "0.0.0.0"
+	}
+	if s.binding == nil && (s.id == "" || s.password == "") {
+		return errors.New("worker requires legacy credentials or native binding configuration")
+	}
+	if s.binding == nil {
+		ip, err := netip.ParseAddr(s.bindIP)
+		if err != nil || ip.IsUnspecified() || ip.IsLoopback() {
+			return errors.New("OPENCODE_WORKER_BIND_IP must be a non-loopback Pod IP")
+		}
 	}
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(s.bindIP, Port),
@@ -91,7 +104,7 @@ func (s *Server) Run(ctx context.Context) error {
 		_ = srv.Close()
 	})
 	defer stop()
-	err = srv.ListenAndServe()
+	err := srv.ListenAndServe()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
@@ -109,6 +122,8 @@ func (s *Server) handler() http.Handler {
 			r.SetURL(s.target)
 			r.Out.Header.Del(GenerationHeader)
 			r.Out.Header.Del(TrustedHostHeader)
+			r.Out.Header.Del(PodUIDHeader)
+			r.Out.Header.Del(BindingChallengeHeader)
 			r.Out.Header.Del("Cookie")
 			r.Out.Header.Del("X-Forwarded-Authorization")
 			if trustedHost != "" && validTrustedHost(trustedHost) { r.Out.Host = trustedHost }
@@ -131,6 +146,7 @@ func (s *Server) handler() http.Handler {
 		},
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc(BindingPath, s.bind)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -210,6 +226,8 @@ func (s *Server) checkout(ctx context.Context, in Init) (string, error) {
 	return root, nil
 }
 
+
+
 func (s *Server) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, got, ok := r.BasicAuth()
@@ -231,16 +249,22 @@ func (s *Server) initialize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid initialization", http.StatusBadRequest)
 		return
 	}
-	if s.id != in.ID {
+	s.initMu.Lock()
+	defer s.initMu.Unlock()
+	s.mu.RLock()
+	id, source := s.id, s.source
+	s.mu.RUnlock()
+	if id != in.ID || source != "" && source != in.Source {
 		http.Error(w, "worker incarnation mismatch", http.StatusConflict)
 		return
 	}
-
-	s.initMu.Lock()
-	defer s.initMu.Unlock()
 	root, err := s.checkout(r.Context(), in)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if err = s.persistCheckoutIdentity(in); err != nil {
+		http.Error(w, "cannot persist checkout identity", http.StatusInternalServerError)
 		return
 	}
 	process, err := s.start(r.Context(), root, in.Source)
@@ -248,7 +272,6 @@ func (s *Server) initialize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot start native server", http.StatusBadGateway)
 		return
 	}
-
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(100 * time.Millisecond)
@@ -257,8 +280,12 @@ func (s *Server) initialize(w http.ResponseWriter, r *http.Request) {
 		if s.probe(ctx) == process.generation {
 			s.mu.Lock()
 			if s.process == process {
+				s.source = in.Source
 				process.ready = true
 				w.Header().Set(GenerationHeader, process.generation)
+				if s.binding != nil {
+					w.Header().Set(PodUIDHeader, s.binding.podUID)
+				}
 				w.WriteHeader(http.StatusNoContent)
 				s.mu.Unlock()
 				return
@@ -322,11 +349,15 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	process := s.process
 	ready := process != nil && process.ready
 	s.mu.RUnlock()
-	if !ready || s.probe(r.Context()) != process.generation {
+	expected := r.Header.Get(GenerationHeader)
+	if !ready || expected != "" && process.generation != expected || s.probe(r.Context()) != process.generation {
 		http.Error(w, "native server unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set(GenerationHeader, process.generation)
+	if s.binding != nil {
+		w.Header().Set(PodUIDHeader, s.binding.podUID)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

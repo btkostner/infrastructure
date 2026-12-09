@@ -91,6 +91,8 @@ func run(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
+	restConfig.QPS = 20
+	restConfig.Burst = 30
 	kube, e := dynamic.NewForConfig(restConfig)
 	if e != nil {
 		return e
@@ -106,6 +108,7 @@ func run(ctx context.Context) error {
 	reconciler := platform.NewReconciler(store, bridge)
 	reconciler.PrepareWorktree = handler.PrepareWorktree
 	reconciler.ReconcileWork = handler.ReconcileWork
+	handler.Nudge = reconciler.Nudge
 	errCh := make(chan error, 3)
 	go func() { errCh <- httpServer.ListenAndServe() }()
 	go func() { errCh <- scaler.Run(ctx) }()

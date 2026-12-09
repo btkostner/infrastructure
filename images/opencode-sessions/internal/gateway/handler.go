@@ -33,6 +33,7 @@ type Handler struct {
 	client        *http.Client
 	sources       map[string]string
 	notifications *notificationGateway
+	Nudge         func(string)
 }
 
 func New(store *session.Store, b *platform.Bridge, c Config) *Handler {
@@ -62,6 +63,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if isWorkerControlPath(r.URL.EscapedPath()) {
+		http.NotFound(w, r)
 		return
 	}
 	if !validRoutePath(r.URL) {
@@ -96,6 +101,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) route(w http.ResponseWriter, r *http.Request, ticketOnly bool) {
 	if r.URL.Path == "/api/session/active" && r.Method == http.MethodGet {
 		h.listActive(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, startupPathPrefix) {
+		h.startupEvents(w, r, strings.TrimPrefix(r.URL.Path, startupPathPrefix))
 		return
 	}
 	if r.URL.Path == "/api/event" {
@@ -286,6 +295,7 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request, ticketOnly bool)
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
+		h.nudge(owner.ID)
 		if mutation.Kind == "delete" {
 			op, e := h.waitOperation(r.Context(), mutation.ID)
 			if e != nil {
@@ -520,10 +530,11 @@ func (h *Handler) createWorktree(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	root, err := h.store.AdmitWorktree(r.Context(), session.WorktreeAdmission{
+	admission := session.WorktreeAdmission{
 		Source: source, Project: input.ProjectID, From: input.From, Branch: input.Branch, Key: key,
 		AllowLegacyReplay: input.From == h.seedDirectory(),
-	})
+	}
+	root, err := h.store.AdmitWorktree(r.Context(), admission)
 	if errors.Is(err, session.ErrMutationConflict) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
@@ -532,6 +543,7 @@ func (h *Handler) createWorktree(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "worktree admission unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	h.nudge(root.ID)
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	for {
@@ -883,7 +895,7 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request, director
 			payload["location"] = map[string]any{"directory": directory}
 			raw, marshalErr := json.Marshal(payload)
 			if marshalErr != nil {
-				http.Error(w, "invalid session payload", 400)
+				http.Error(w, "invalid session payload", http.StatusBadRequest)
 				return
 			}
 			if admitErr := h.store.AdmitSessionCreate(r.Context(), source, directory, sessionID, raw); admitErr != nil {
@@ -897,11 +909,12 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request, director
 				}
 				return
 			}
-			root, err = h.store.RootForSession(r.Context(), sessionID)
+			root, err = h.store.ResolveSession(r.Context(), sessionID)
 			if err != nil {
 				http.Error(w, "session admission unavailable", http.StatusServiceUnavailable)
 				return
 			}
+			h.nudge(root.ID)
 			h.finishDirectSessionCreate(w, r, root, sessionID)
 			return
 		}
@@ -938,6 +951,7 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request, director
 		http.Error(w, err.Error(), 409)
 		return
 	}
+	h.nudge(root.ID)
 	if reservation == "ready" {
 		status, body, contentType, e := h.store.SessionCreateResult(r.Context(), sessionID)
 		if e != nil {
@@ -1269,6 +1283,10 @@ func (h *Handler) proxy(w http.ResponseWriter, r *http.Request, ip, rootID, gene
 }
 
 func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, target *url.URL, rootID, generation string) {
+	if isWorkerControlPath(r.URL.EscapedPath()) {
+		http.NotFound(w, r)
+		return
+	}
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.SetURL(target)
@@ -1322,6 +1340,9 @@ func (h *Handler) nativeRequest(ctx context.Context, ip, method, p string, body 
 	req, err := http.NewRequestWithContext(ctx, method, "http://"+ip+":"+worker.Port+p, reader)
 	if err != nil {
 		return nil, err
+	}
+	if isWorkerControlPath(req.URL.EscapedPath()) {
+		return nil, errors.New("gateway cannot forward a worker control request")
 	}
 	req.SetBasicAuth(worker.Username, password)
 	req.Header.Set(worker.GenerationHeader, generation)
@@ -1379,11 +1400,8 @@ func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	go func() { _, _ = io.Copy(eventWriter{write: write}, front.Body); cancel() }()
-	type attached struct {
-		generation string
-		cancel     context.CancelFunc
-	}
-	seen := map[string]attached{}
+	seen := map[string]eventAttachment{}
+	exited := make(chan eventStreamExit)
 	for {
 		roots, e := h.store.Roots(ctx)
 		current := map[string]bool{}
@@ -1393,21 +1411,25 @@ func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				current[root.ID] = true
+				if !eventWorkerNeedsResolution(root, seen) {
+					continue
+				}
 				ip, _, _, generation, e := h.bridge.ResolveReadyWorker(ctx, root)
-				if e != nil {
+				if e != nil || root.Generation == "" || root.Generation != generation {
 					continue
 				}
-				if root.Generation == "" || root.Generation != generation {
-					continue
-				}
-				if old, ok := seen[root.ID]; ok && old.generation == generation {
-					continue
-				} else if ok {
+				if old, ok := seen[root.ID]; ok {
 					old.cancel()
 				}
 				child, stop := context.WithCancel(ctx)
-				seen[root.ID] = attached{generation: generation, cancel: stop}
-				go h.workerEvents(child, r, root, ip, generation, write)
+				seen[root.ID] = eventAttachment{generation: generation, cancel: stop}
+				go func(root session.Root, ip, generation string, child context.Context) {
+					h.workerEvents(child, r, root, ip, generation, write)
+					select {
+					case exited <- eventStreamExit{rootID: root.ID, generation: generation}:
+					case <-child.Done():
+					}
+				}(root, ip, generation, child)
 			}
 		}
 		for rootID, old := range seen {
@@ -1422,6 +1444,8 @@ func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 				old.cancel()
 			}
 			return
+		case exit := <-exited:
+			detachEventWorker(seen, exit.rootID, exit.generation)
 		case <-time.After(time.Second):
 		}
 	}
@@ -1430,6 +1454,31 @@ func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 type eventWriter struct{ write func([]byte) }
 
 func (w eventWriter) Write(data []byte) (int, error) { w.write(data); return len(data), nil }
+
+type eventAttachment struct {
+	generation string
+	cancel     context.CancelFunc
+}
+
+type eventStreamExit struct {
+	rootID     string
+	generation string
+}
+
+func eventWorkerNeedsResolution(root session.Root, seen map[string]eventAttachment) bool {
+	current, ok := seen[root.ID]
+	return !ok || root.Generation == "" || current.generation != root.Generation
+}
+
+func detachEventWorker(seen map[string]eventAttachment, rootID, generation string) bool {
+	current, ok := seen[rootID]
+	if !ok || current.generation != generation {
+		return false
+	}
+	current.cancel()
+	delete(seen, rootID)
+	return true
+}
 
 func (h *Handler) workerEvents(ctx context.Context, browser *http.Request, root session.Root, ip, generation string, write func([]byte)) {
 	q := browser.URL.Query()
@@ -1703,4 +1752,22 @@ func directoryOf(r *http.Request) (string, error) {
 		}
 	}
 	return first, nil
+}
+func (h *Handler) nudge(rootID string) {
+	if h.Nudge != nil && rootID != "" {
+		h.Nudge(rootID)
+	}
+}
+
+func isWorkerControlPath(escapedPath string) bool {
+	decoded, err := url.PathUnescape(escapedPath)
+	if err != nil {
+		return false
+	}
+	segment, _, _ := strings.Cut(strings.TrimPrefix(path.Clean(decoded), "/"), "/")
+	switch "/" + segment {
+	case "/healthz", "/readyz", "/init", worker.BindingPath:
+		return true
+	}
+	return false
 }

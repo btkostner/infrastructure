@@ -384,6 +384,60 @@ func TestGatewayForwardsConfiguredPTYHostInsteadOfClientHeader(t *testing.T) {
 	}
 }
 
+func TestWorkerProxyRejectsControlRequestsBeforeForwarding(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/bind" {
+			t.Errorf("worker received control request %s %s", r.Method, r.URL)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{cfg: Config{FrontPassword: "front-secret"}}
+	for _, tt := range []struct {
+		method, path string
+		upgrade      bool
+	}{
+		{method: http.MethodGet, path: "/healthz"},
+		{method: http.MethodGet, path: "/readyz"},
+		{method: http.MethodPost, path: "/init"},
+		{method: http.MethodGet, path: "/bind"},
+		{method: http.MethodPost, path: "/%62ind", upgrade: true},
+		{method: http.MethodPost, path: "/api/../bind/?directory=/workspace/project"},
+	} {
+		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
+			r := httptest.NewRequest(tt.method, tt.path, nil)
+			r.SetBasicAuth(worker.Username, h.cfg.FrontPassword)
+			if tt.upgrade {
+				r.Header.Set("Connection", "Upgrade")
+				r.Header.Set("Upgrade", "websocket")
+			}
+			w := httptest.NewRecorder()
+			h.proxyTo(w, r, target, "root-id", "generation-1")
+			if w.Code != http.StatusNotFound {
+				t.Fatalf("worker proxy status=%d, want 404", w.Code)
+			}
+			if tt.path == "/healthz" || tt.path == "/readyz" {
+				return // The gateway serves its own probes at these paths.
+			}
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != http.StatusNotFound {
+				t.Fatalf("gateway status=%d, want 404", w.Code)
+			}
+		})
+	}
+	r := httptest.NewRequest(http.MethodGet, "/api/bind", nil)
+	w := httptest.NewRecorder()
+	h.proxyTo(w, r, target, "root-id", "generation-1")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("application request status=%d, want 204", w.Code)
+	}
+}
+
 func TestStockWorktreePayloadAndBranchValidation(t *testing.T) {
 	var payload struct {
 		ProjectID string `json:"projectID"`

@@ -10,10 +10,98 @@ import (
 
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/session"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 )
+func TestSandboxOwnerChainRequiresControllerUIDAndKind(t *testing.T) {
+	controller := true
+	sandbox := &unstructured.Unstructured{}
+	sandbox.SetOwnerReferences([]metav1.OwnerReference{{UID: types.UID("claim-uid"), Kind: "SandboxClaim", Controller: &controller}})
+	if !ownedBy(sandbox, types.UID("claim-uid"), "SandboxClaim") {
+		t.Fatal("sandbox with current Claim controller was rejected")
+	}
+	if ownedBy(sandbox, types.UID("other-claim"), "SandboxClaim") || ownedBy(sandbox, types.UID("claim-uid"), "Other") {
+		t.Fatal("sandbox accepted a mismatched claim UID or owner kind")
+	}
+	nonController := false
+	sandbox.SetOwnerReferences([]metav1.OwnerReference{{UID: types.UID("claim-uid"), Kind: "SandboxClaim", Controller: &nonController}})
+	if ownedBy(sandbox, types.UID("claim-uid"), "SandboxClaim") {
+		t.Fatal("sandbox accepted a non-controller owner")
+	}
+}
+func TestEnsureClaimCreatesNativeClaimAndDoesNotRewriteLegacyClaim(t *testing.T) {
+	const rootID = "01234567890123456789012345678901"
+	const claimUID = types.UID("claim-uid")
+	for _, legacy := range []bool{false, true} {
+		t.Run(map[bool]string{false: "native", true: "legacy"}[legacy], func(t *testing.T) {
+			patches := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path != "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/workers/sandboxclaims/"+objectName(rootID) {
+					t.Errorf("claim API path = %q", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if r.Method == http.MethodGet && legacy {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"apiVersion": "extensions.agents.x-k8s.io/v1beta1", "kind": "SandboxClaim",
+						"metadata": map[string]any{"name": objectName(rootID), "namespace": "workers", "uid": claimUID},
+						"spec": map[string]any{"env": []any{map[string]any{"name": "OPENCODE_WORKER_ID", "value": rootID}}},
+						"status": map[string]any{"sandbox": map[string]any{"name": "sandbox"}},
+					})
+					return
+				}
+				if r.Method == http.MethodGet {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if r.Method != http.MethodPatch {
+					t.Errorf("unexpected claim API method %s", r.Method)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				patches++
+				var claim map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&claim); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				spec := claim["spec"].(map[string]any)
+				if _, exists := spec["env"]; exists {
+					t.Error("native claim must not override template environment")
+				}
+				podMeta := spec["additionalPodMetadata"].(map[string]any)
+				labels := podMeta["labels"].(map[string]any)
+				if labels["sandbox.users.io/root"] != rootID {
+					t.Errorf("native Pod root label = %v", labels["sandbox.users.io/root"])
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"apiVersion": "extensions.agents.x-k8s.io/v1beta1", "kind": "SandboxClaim",
+					"metadata": map[string]any{"name": objectName(rootID), "namespace": "workers", "uid": claimUID},
+				})
+			}))
+			defer server.Close()
+			client, err := dynamic.NewForConfig(&rest.Config{Host: server.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bridge := &Bridge{client: client, namespace: "workers", pool: "pool"}
+			gotUID, _, err := bridge.EnsureClaim(t.Context(), session.Root{ID: rootID})
+			if err != nil || gotUID != string(claimUID) {
+				t.Fatalf("EnsureClaim = %q, %v", gotUID, err)
+			}
+			if legacy && patches != 0 {
+				t.Fatal("existing legacy claim was patched")
+			}
+			if !legacy && patches != 1 {
+				t.Fatalf("native claim patches = %d, want 1", patches)
+			}
+		})
+	}
+}
 
 func TestScaleTargetDoesNotOwnReplicas(t *testing.T) {
 	scale := scaleTargetObject("oc-root", "developer", Selector("oc-root"))

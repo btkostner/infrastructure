@@ -715,3 +715,26 @@ func TestFinishExpiryPurgesSessionDataAndKeepsIDFences(t *testing.T) {
 		t.Fatal("expiry cleanup crossed a completed fence")
 	}
 }
+
+func TestSessionStartupIsOneDurableSnapshot(t *testing.T) {
+	ctx := context.Background()
+	s := testStore(t)
+	const sessionID = "ses_startup_snapshot"
+	root, err := s.Admit(ctx, "https://example.invalid/source", "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(ctx, `INSERT INTO sessions(id,root_id,state) VALUES($1,$2,'creating')`, sessionID, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(ctx, `INSERT INTO operations(id,root_id,kind,subject,status,state) VALUES($1,$2,'create',$3,202,'accepted')`, "create-"+sessionID, root.ID, sessionID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.SessionStartup(ctx, sessionID)
+	if err != nil || got.SessionState != "creating" || got.RootState != "active" || got.RootPhase != "preparing" || got.OperationState != "accepted" || got.OperationStatus != 202 || got.DeletePending {
+		t.Fatalf("startup snapshot=%+v err=%v", got, err)
+	}
+	if _, err = s.SessionStartup(ctx, "ses_unknown"); err == nil {
+		t.Fatal("unknown session returned startup state")
+	}
+}
