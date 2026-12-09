@@ -45,6 +45,15 @@ func (r *Reconciler) Step(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if root.State != "expiring" {
+			current, expired, err := r.sessions.BeginExpiry(ctx, root.ID)
+			if err != nil {
+				continue
+			}
+			if expired {
+				root = current
+			}
+		}
 		if root.State == "expiring" {
 			if err := r.bridge.DeleteClaim(ctx, root); err != nil && !apierrors.IsNotFound(err) {
 				continue
@@ -55,22 +64,6 @@ func (r *Reconciler) Step(ctx context.Context) error {
 			if err := r.sessions.FinishExpiry(ctx, root.ID); err != nil {
 				continue
 			}
-			continue
-		}
-		if root.State == "expired" {
-			continue
-		}
-		if _, ok, err := r.sessions.BeginExpiry(ctx, root.ID); err != nil {
-			continue
-		} else if ok {
-			root.State = "expiring"
-			if err = r.bridge.DeleteClaim(ctx, root); err != nil && !apierrors.IsNotFound(err) {
-				continue
-			}
-			if err = r.bridge.DeleteScaleTarget(ctx, root); err != nil {
-				continue
-			}
-			_ = r.sessions.FinishExpiry(ctx, root.ID)
 			continue
 		}
 		if err := r.bridge.EnsureScaleTarget(ctx, root); err != nil {
@@ -90,14 +83,17 @@ func (r *Reconciler) Step(ctx context.Context) error {
 			root.ClaimUID = claimUID
 		}
 		if err = r.bridge.ObserveReplicas(ctx, root); err != nil {
+			log.Printf("session %s: report replicas: %v", root.ID, err)
 			continue
 		}
 		desired, err := r.bridge.DesiredReplicas(ctx, root)
 		if err != nil {
+			log.Printf("session %s: read desired replicas: %v", root.ID, err)
 			continue
 		}
 		if desired > 0 || root.State == "active" {
 			if err = r.bridge.SetClaimMode(ctx, root, "Running"); err != nil {
+				log.Printf("session %s: set running mode: %v", root.ID, err)
 				continue
 			}
 		}
@@ -107,6 +103,7 @@ func (r *Reconciler) Step(ctx context.Context) error {
 		}
 		ip, sandbox, claim, err := r.bridge.ResolveWorkerPod(ctx, root)
 		if err != nil {
+			log.Printf("session %s: resolve worker pod: %v", root.ID, err)
 			continue
 		}
 		if claim != root.ClaimUID {
@@ -114,16 +111,19 @@ func (r *Reconciler) Step(ctx context.Context) error {
 		}
 		generation, err := r.bridge.BootstrapWorker(ctx, root, ip)
 		if err != nil {
+			log.Printf("session %s: bootstrap worker: %v", root.ID, err)
 			continue
 		}
 		// Bootstrap acknowledges native startup; read it again through the
 		// authenticated readiness path before committing generation adoption.
 		generation, err = r.bridge.nativeReady(ctx, ip, root.ID, generation)
 		if err != nil {
+			log.Printf("session %s: verify native readiness: %v", root.ID, err)
 			continue
 		}
 		if root.Generation != generation || root.SandboxUID != sandbox {
 			if err = r.sessions.AdoptWorker(ctx, root, sandbox, generation); err != nil {
+				log.Printf("session %s: adopt worker: %v", root.ID, err)
 				continue
 			}
 			root.Generation, root.SandboxUID = generation, sandbox
@@ -131,6 +131,7 @@ func (r *Reconciler) Step(ctx context.Context) error {
 		}
 		if root.Phase == "preparing" && r.PrepareWorktree != nil {
 			if err = r.PrepareWorktree(ctx, root); err != nil {
+				log.Printf("session %s: prepare worktree: %v", root.ID, err)
 				continue
 			}
 			root, err = r.sessions.Root(ctx, root.ID)
@@ -140,6 +141,7 @@ func (r *Reconciler) Step(ctx context.Context) error {
 		}
 		if root.Phase == "prepared" && r.ReconcileWork != nil {
 			if err = r.ReconcileWork(ctx, root); err != nil {
+				log.Printf("session %s: reconcile work: %v", root.ID, err)
 				continue
 			}
 		}
