@@ -60,6 +60,8 @@ spec:
         - ports:
             - port: "4096"
               protocol: TCP
+            - port: "4098"
+              protocol: TCP
     - toEndpoints:
         - matchLabels:
             k8s:io.kubernetes.pod.namespace: opencode-workers
@@ -100,6 +102,8 @@ spec:
       toPorts:
         - ports:
             - port: "4096"
+              protocol: TCP
+            - port: "4098"
               protocol: TCP
   egress:
     - toEndpoints:

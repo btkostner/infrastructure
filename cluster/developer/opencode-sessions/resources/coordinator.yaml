@@ -33,7 +33,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: coordinator
-          image: ghcr.io/btkostner/opencode-sessions-coordinator:sha-9492752d924aadded441abefba591823f43d310a
+          image: ghcr.io/btkostner/opencode-sessions-coordinator:sha-2d0729537226eff857b409a167f465e6de10726e
           imagePullPolicy: Always
           ports:
             - name: http
@@ -78,6 +78,8 @@ spec:
                   key: database_url
             - name: OPENCODE_FRONT_URL
               value: http://opencode-pilot-front.developer.svc.cluster.local:4096
+            - name: OPENCODE_PROJECT_CATALOG_URL
+              value: http://opencode-pilot-front.developer.svc.cluster.local:4098
             - name: OPENCODE_FRONT_PASSWORD
               valueFrom:
                 secretKeyRef:

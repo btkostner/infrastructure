@@ -32,7 +32,9 @@ spec:
           command:
             - sh
             - -ec
-            - git clone --depth 1 https://github.com/btkostner/infrastructure.git /workspace/project
+            - |
+              mkdir -p /catalog/worktrees
+              git clone --depth 1 https://github.com/btkostner/infrastructure.git /workspace/project
           securityContext:
             runAsUser: 1001
             runAsGroup: 1001
@@ -44,6 +46,8 @@ spec:
           volumeMounts:
             - name: workspace
               mountPath: /workspace
+            - name: catalog
+              mountPath: /catalog
       containers:
         - name: front
           image: ghcr.io/btkostner/opencode:2.4.5
@@ -110,6 +114,46 @@ spec:
               mountPath: /workspace
             - name: catalog
               mountPath: /catalog
+            - name: catalog
+              mountPath: /data/worktrees
+              subPath: worktrees
+              readOnly: true
+        - name: project-catalog
+          image: ghcr.io/btkostner/opencode-sessions-coordinator:sha-2d0729537226eff857b409a167f465e6de10726e
+          imagePullPolicy: Always
+          args: [project-catalog]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: catalog
+              containerPort: 4098
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: catalog
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          env:
+            - name: OPENCODE_FRONT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-config
+                  key: password
+            - name: OPENCODE_PROJECTS_JSON
+              valueFrom:
+                configMapKeyRef:
+                  name: opencode-pilot-config
+                  key: projects.json
+          volumeMounts:
+            - name: catalog
+              mountPath: /data/worktrees
+              subPath: worktrees
       volumes:
         - name: workspace
           emptyDir: {}
