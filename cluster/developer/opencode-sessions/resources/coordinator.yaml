@@ -81,8 +81,8 @@ spec:
             - name: OPENCODE_FRONT_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: opencode-pilot-secrets
-                  key: front_password
+                  name: opencode-config
+                  key: password
             - name: OPENCODE_WORKER_PASSWORD
               valueFrom:
                 secretKeyRef:

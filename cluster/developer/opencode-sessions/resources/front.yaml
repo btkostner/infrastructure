@@ -101,8 +101,8 @@ spec:
             - name: OPENCODE_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: opencode-pilot-secrets
-                  key: front_password
+                  name: opencode-config
+                  key: password
             - name: OPENCODE_CONFIG_CONTENT
               value: '{"$schema":"https://opencode.ai/config.json","provider":{},"mcp":{}}'
           volumeMounts:
