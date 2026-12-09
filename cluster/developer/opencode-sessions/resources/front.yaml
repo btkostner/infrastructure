@@ -93,7 +93,7 @@ spec:
             - name: XDG_CONFIG_HOME
               value: /workspace/.config
             - name: XDG_DATA_HOME
-              value: /workspace/.local/share
+              value: /catalog
             - name: XDG_STATE_HOME
               value: /workspace/.local/state
             - name: OPENCODE_DISABLE_AUTOUPDATE
@@ -109,7 +109,7 @@ spec:
             - name: workspace
               mountPath: /workspace
             - name: catalog
-              mountPath: /workspace/.local/share
+              mountPath: /catalog
       volumes:
         - name: workspace
           emptyDir: {}
