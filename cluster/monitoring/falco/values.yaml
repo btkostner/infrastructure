@@ -1,0 +1,45 @@
+driver:
+  kind: modern_ebpf
+  loader:
+    enabled: false
+
+collectors:
+  containerEngine:
+    engines:
+      docker:
+        enabled: false
+      podman:
+        enabled: false
+      containerd:
+        enabled: false
+      cri:
+        enabled: true
+        # The chart mounts only this socket's parent directory so it survives runtime restarts.
+        sockets: [/run/containerd/containerd.sock]
+      lxc:
+        enabled: false
+      libvirt_lxc:
+        enabled: false
+      bpm:
+        enabled: false
+
+falco:
+  json_output: true
+  stdout_output:
+    enabled: true
+  syslog_output:
+    enabled: false
+
+metrics:
+  enabled: true
+  service:
+    create: true
+
+serviceMonitor:
+  create: true
+
+falcosidekick:
+  enabled: false
+
+responseActions:
+  enabled: false
