@@ -13,3 +13,11 @@ helmCharts:
     repo: https://helm.cilium.io
     valuesFile: ./values.yaml
     version: 1.8.0
+configMapGenerator:
+  - name: tetragon-dashboard
+    files:
+      - tetragon.json=dashboards/tetragon.json
+    options:
+      disableNameSuffixHash: true
+      labels:
+        grafana_dashboard: "1"

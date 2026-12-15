@@ -39,7 +39,20 @@ serviceMonitor:
   create: true
 
 falcosidekick:
-  enabled: false
+  enabled: true
+  webui:
+    enabled: true
+    replicaCount: 1
+    ttl: 7d
+    disableauth: false
+    user: ""
+    existingSecret: falcosidekick-ui-credentials
+    image:
+      # The chart's default UI image does not reliably enforce authentication.
+      tag: "2.3.1"
+    redis:
+      storageEnabled: true
+      storageClass: ceph-safe-block
 
 responseActions:
   enabled: false

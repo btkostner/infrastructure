@@ -13,3 +13,7 @@ helmCharts:
     repo: https://falcosecurity.github.io/charts
     valuesFile: ./values.yaml
     version: 9.2.2
+
+resources:
+  - ./resources/ui-http-route.yaml
+  - ./resources/ui-secret.yaml
