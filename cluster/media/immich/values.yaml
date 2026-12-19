@@ -7,7 +7,7 @@ controllers:
     containers:
       main:
         image:
-          tag: v3.4.1
+          tag: v4.0.0
         resources:
           requests:
             gpu.intel.com/i915: 1
@@ -28,13 +28,21 @@ controllers:
                 key: password
           TZ: America/Los_Angeles
 
+server:
+  persistence:
+    cache:
+      type: persistentVolumeClaim
+      accessMode: ReadWriteOnce
+      size: 10Gi
+      storageClass: ceph-safe-block
+
 machine-learning:
   controllers:
     main:
       containers:
         main:
           image:
-            tag: v3.4.1-openvino
+            tag: v4.0.0-openvino
           env:
             MACHINE_LEARNING_MODEL_REVISION: v2
           resources:
