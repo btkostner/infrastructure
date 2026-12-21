@@ -1,0 +1,141 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: immich-public-proxy
+  labels:
+    app: immich-public-proxy
+spec:
+  # IPP generates a new password-cookie signing key per process.
+  replicas: 1
+  revisionHistoryLimit: 1
+  selector:
+    matchLabels:
+      app: immich-public-proxy
+  template:
+    metadata:
+      labels:
+        app: immich-public-proxy
+    spec:
+      automountServiceAccountToken: false
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "1"
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: immich-public-proxy
+          image: docker.io/alangrainger/immich-public-proxy:4.3.1@sha256:65b6fdf780179b69cd0147dd195974bf6715914ac8518fe5b848293be31026da
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+          args:
+            # IPP logs share keys on both output streams.
+            - exec node dist/index.js >/dev/null 2>&1
+          env:
+            - name: IMMICH_URL
+              value: http://immich-server.media.svc.cluster.local:2283
+            - name: PUBLIC_BASE_URL
+              value: https://albums.btkostner.network
+            - name: CONFIG
+              value: |-
+                {
+                  "ipp": {
+                    "allowDownload": 1,
+                    "maxDownloadQuality": "preview",
+                    "downloadedFilename": 2,
+                    "maxZoomQuality": "preview",
+                    "motionPhotos": false,
+                    "showHomePage": false,
+                    "allowSlugLinks": false,
+                    "uploadUrl": "",
+                    "shareCacheTime": 1,
+                    "trustProxy": false,
+                    "unlockRateLimit": 10,
+                    "showMetadata": {
+                      "description": { "caption": false, "sidebar": false },
+                      "exif": {
+                        "dateTimeOriginal": false,
+                        "timeZone": false,
+                        "fileName": false,
+                        "dimensions": false,
+                        "fileSize": false,
+                        "make": false,
+                        "model": false,
+                        "lensModel": false,
+                        "exposureTime": false,
+                        "iso": false,
+                        "fNumber": false,
+                        "focalLength": false
+                      },
+                      "location": {
+                        "city": false,
+                        "state": false,
+                        "country": false,
+                        "gps": false,
+                        "webLink": false
+                      }
+                    },
+                    "gallery": {
+                      "showTitle": false,
+                      "showDescription": false,
+                      "showExpiryDate": false,
+                      "showDownloadZip": true,
+                      "groupByDate": false,
+                      "singleImage": false,
+                      "singleVideo": true,
+                      "singleItemAutoOpen": true,
+                      "cacheTime": 0
+                    },
+                    "lightbox": {
+                      "showDownload": false,
+                      "autoPlayVideos": false
+                    },
+                    "responseHeaders": {
+                      "Cache-Control": "private, no-store",
+                      "X-Content-Type-Options": "nosniff",
+                      "X-Frame-Options": "DENY",
+                      "Referrer-Policy": "no-referrer"
+                    }
+                  }
+                }
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /share/healthcheck
+              port: http
+            failureThreshold: 24
+            periodSeconds: 5
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /share/healthcheck
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL

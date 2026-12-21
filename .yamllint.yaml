@@ -1,5 +1,8 @@
 extends: default
 
+ignore: |
+  /cluster/*/*/charts/
+
 rules:
   comments: disable
   comments-indentation: disable
