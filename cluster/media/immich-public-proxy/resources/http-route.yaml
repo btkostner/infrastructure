@@ -24,6 +24,10 @@ spec:
             type: Exact
             value: /share/unlock
           method: POST
+        - path:
+            type: RegularExpression
+            value: /share/[A-Za-z0-9_-]+/download
+          method: POST
       filters:
         - type: ResponseHeaderModifier
           responseHeaderModifier:

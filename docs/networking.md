@@ -122,6 +122,6 @@ To make this fully work, a ddns job on the cluster keeps the `abraxis.tv` Cloudf
 
 ### Shared photo albums
 
-Use `photos.btkostner.network` over WARP to sign in to Immich. Create a shared link with an expiration date. Keep downloads, uploads and metadata off. Anyone with the link can view the album unless you also set a password. Revoke the link in Immich to stop access.
+Use `photos.btkostner.network` over WARP to sign in to Immich. Create a shared link with an expiration date. Enable downloads on the link to show **Download all** and let visitors save a ZIP of preview-quality photos. Keep uploads and metadata off. Anyone with the link can view the album unless you also set a password. Revoke the link in Immich to stop access.
 
 Immich uses `https://albums.btkostner.network` as its external domain. Only `/share/` links work there. For other Immich links, use the private hostname. The public DNS record points to the `cluster` tunnel. Cloudflare applies the hostname's firewall, rate limit and cache bypass rules before forwarding HTTPS to `192.168.3.52` with the album hostname as both SNI and Host. WARP clients use the internal gateway directly and do not pass through those public rules. Both routes serve [Immich Public Proxy](https://docs.ipp.nz/) rather than the Immich web app.

@@ -46,7 +46,7 @@ spec:
               value: |-
                 {
                   "ipp": {
-                    "allowDownload": 0,
+                    "allowDownload": 1,
                     "maxDownloadQuality": "preview",
                     "downloadedFilename": 2,
                     "maxZoomQuality": "preview",
@@ -85,7 +85,7 @@ spec:
                       "showTitle": false,
                       "showDescription": false,
                       "showExpiryDate": false,
-                      "showDownloadZip": false,
+                      "showDownloadZip": true,
                       "groupByDate": false,
                       "singleImage": false,
                       "singleVideo": true,
