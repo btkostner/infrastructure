@@ -16,6 +16,7 @@ controllers:
         env:
           DB_HOSTNAME: immich-database-rw
           DB_DATABASE_NAME: immich
+          IMMICH_CONFIG_SERVER_EXTERNAL_DOMAIN: https://albums.btkostner.network
           DB_USERNAME:
             valueFrom:
               secretKeyRef:
