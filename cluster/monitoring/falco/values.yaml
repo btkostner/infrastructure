@@ -1,0 +1,58 @@
+driver:
+  kind: modern_ebpf
+  loader:
+    enabled: false
+
+collectors:
+  containerEngine:
+    engines:
+      docker:
+        enabled: false
+      podman:
+        enabled: false
+      containerd:
+        enabled: false
+      cri:
+        enabled: true
+        # The chart mounts only this socket's parent directory so it survives runtime restarts.
+        sockets: [/run/containerd/containerd.sock]
+      lxc:
+        enabled: false
+      libvirt_lxc:
+        enabled: false
+      bpm:
+        enabled: false
+
+falco:
+  json_output: true
+  stdout_output:
+    enabled: true
+  syslog_output:
+    enabled: false
+
+metrics:
+  enabled: true
+  service:
+    create: true
+
+serviceMonitor:
+  create: true
+
+falcosidekick:
+  enabled: true
+  webui:
+    enabled: true
+    replicaCount: 1
+    ttl: 7d
+    disableauth: false
+    user: ""
+    existingSecret: falcosidekick-ui-credentials
+    image:
+      # The chart's default UI image does not reliably enforce authentication.
+      tag: "2.3.1"
+    redis:
+      storageEnabled: true
+      storageClass: ceph-safe-block
+
+responseActions:
+  enabled: false
