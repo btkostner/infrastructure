@@ -7,7 +7,7 @@ controllers:
     containers:
       main:
         image:
-          tag: v4.0.0
+          tag: v4.0.1
         resources:
           requests:
             gpu.intel.com/i915: 1
@@ -42,7 +42,7 @@ machine-learning:
       containers:
         main:
           image:
-            tag: v4.0.0-openvino
+            tag: v4.0.1-openvino
           env:
             MACHINE_LEARNING_MODEL_REVISION: v2
           resources:
