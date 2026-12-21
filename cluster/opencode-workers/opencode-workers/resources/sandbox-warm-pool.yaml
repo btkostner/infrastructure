@@ -3,9 +3,9 @@ kind: SandboxWarmPool
 metadata:
   name: opencode-worker
 spec:
-  replicas: 0
+  replicas: 1
   readinessGracePeriodSeconds: 120
   updateStrategy:
-    type: OnReplenish
+    type: Recreate
   sandboxTemplateRef:
     name: opencode-worker

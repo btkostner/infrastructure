@@ -280,3 +280,18 @@ func (s *Store) SessionRetired(ctx context.Context, rootID, sessionID string) (b
 	}
 	return state == "deleted" || state == "retired", nil
 }
+
+type SessionStartup struct {
+	SessionState, RootState, RootPhase, Generation, OperationState string
+	OperationStatus                                                int
+	DeletePending                                                  bool
+}
+
+// SessionStartup returns the durable session and worker state in one snapshot.
+func (s *Store) SessionStartup(ctx context.Context, sessionID string) (SessionStartup, error) {
+	var startup SessionStartup
+	err := s.db.QueryRow(ctx, `SELECT s.state,r.state,r.phase,r.generation,COALESCE(o.state,''),COALESCE(o.status,0),s.delete_pending
+		FROM sessions s JOIN roots r ON r.id=s.root_id LEFT JOIN operations o ON o.id='create-'||s.id
+		WHERE s.id=$1`, sessionID).Scan(&startup.SessionState, &startup.RootState, &startup.RootPhase, &startup.Generation, &startup.OperationState, &startup.OperationStatus, &startup.DeletePending)
+	return startup, err
+}

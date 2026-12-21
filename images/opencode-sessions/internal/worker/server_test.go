@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestSecretIsRootScoped(t *testing.T) {
@@ -20,6 +23,58 @@ func TestSecretIsRootScoped(t *testing.T) {
 	}
 	if first == Secret("master", "root-b") || first == Secret("other", "root-a") {
 		t.Fatal("different roots and masters must not share credentials")
+	}
+}
+func TestSignedWorkerBindingChecksPodExpiryAndReplay(t *testing.T) {
+	signer := NewBindingSigner("coordinator master")
+	newServer := func(podUID string) *Server {
+		return &Server{data: t.TempDir(), binding: newBindingVerifier(podUID, signer.PublicKey())}
+	}
+	send := func(server *Server, binding Binding) ([]byte, *httptest.ResponseRecorder) {
+		handler := server.handler()
+		challenge := httptest.NewRecorder()
+		handler.ServeHTTP(challenge, httptest.NewRequest(http.MethodGet, BindingPath, nil))
+		binding.Challenge = challenge.Header().Get(BindingChallengeHeader)
+		body, err := signer.Sign(binding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, BindingPath, strings.NewReader(string(raw))))
+		return raw, response
+	}
+	valid := Binding{RootID: "root-a", Role: "worker", Source: "https://git.example/repo", Password: Secret("master", "root-a"), PodUID: "pod-a", ExpiresAt: time.Now().Add(time.Minute)}
+	server := newServer("pod-a")
+	raw, response := send(server, valid)
+	if response.Code != http.StatusNoContent || server.id != valid.RootID || server.source != valid.Source || server.password != valid.Password {
+		t.Fatalf("valid binding status/state = %d, %q/%q; want bound worker", response.Code, server.id, server.source)
+	}
+	replay := httptest.NewRecorder()
+	server.handler().ServeHTTP(replay, httptest.NewRequest(http.MethodPost, BindingPath, strings.NewReader(string(raw))))
+	if replay.Code != http.StatusConflict {
+		t.Fatalf("replay status = %d, want conflict", replay.Code)
+	}
+	wrongPod := valid
+	wrongPod.PodUID = "pod-b"
+	_, response = send(newServer("pod-a"), wrongPod)
+	if response.Code != http.StatusConflict {
+		t.Fatalf("wrong-Pod binding status = %d, want conflict", response.Code)
+	}
+	expired := valid
+	expired.ExpiresAt = time.Now().Add(-time.Second)
+	_, response = send(newServer("pod-a"), expired)
+	if response.Code != http.StatusConflict {
+		t.Fatalf("expired binding status = %d, want conflict", response.Code)
+	}
+	wrongRole := valid
+	wrongRole.Role = "coordinator"
+	_, response = send(newServer("pod-a"), wrongRole)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("wrong-role binding status = %d, want bad request", response.Code)
 	}
 }
 
@@ -71,6 +126,8 @@ func TestCheckoutResumesOnlyMatchingSourceAndIdentity(t *testing.T) {
 		t.Fatal("checkout accepted a different source")
 	}
 }
+
+
 
 func TestWorkerListenerRequiresDerivedCredentialAndGeneration(t *testing.T) {
 	server := &Server{id: "root", password: Secret("master", "root")}

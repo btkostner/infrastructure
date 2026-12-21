@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,13 +34,15 @@ type Bridge struct {
 	namespace, pool string
 	sessions        *session.Store
 	workerPassword  string
+	workerSigner    worker.BindingSigner
 	idleGrace       time.Duration
 	httpClient      *http.Client
 }
 
 func NewBridge(c dynamic.Interface, store *session.Store, namespace, pool, password string, idleGrace time.Duration) *Bridge {
-	return &Bridge{client: c, namespace: namespace, pool: pool, sessions: store, workerPassword: password, idleGrace: idleGrace, httpClient: &http.Client{}}
+	return &Bridge{client: c, namespace: namespace, pool: pool, sessions: store, workerPassword: password, workerSigner: worker.NewBindingSigner(password), idleGrace: idleGrace, httpClient: &http.Client{}}
 }
+
 
 func objectName(root string) string { return "oc-" + root[:24] }
 func scaleTargetObject(name, namespace, selector string) map[string]any {
@@ -144,6 +147,9 @@ func (b *Bridge) ObserveReplicas(ctx context.Context, r session.Root) error {
 		if err != nil {
 			return err
 		}
+		if !ownedBy(sandbox, claim.GetUID(), "SandboxClaim") {
+			return errors.New("sandbox is not owned by current claim")
+		}
 		sandboxUID = sandbox.GetUID()
 	}
 	pods, err := b.client.Resource(podGVR).Namespace(b.namespace).List(ctx, metav1.ListOptions{LabelSelector: Selector(name)})
@@ -154,7 +160,7 @@ func (b *Bridge) ObserveReplicas(ctx context.Context, r session.Root) error {
 	for _, pod := range pods.Items {
 		owned := false
 		for _, owner := range pod.GetOwnerReferences() {
-			if owner.Controller != nil && *owner.Controller && owner.UID == sandboxUID {
+			if owner.Controller != nil && *owner.Controller && owner.UID == sandboxUID && owner.Kind == "Sandbox" {
 				owned = true
 				break
 			}
@@ -176,97 +182,151 @@ func (b *Bridge) ObserveReplicas(ctx context.Context, r session.Root) error {
 
 func (b *Bridge) EnsureClaim(ctx context.Context, r session.Root) (string, string, error) {
 	name := objectName(r.ID)
+	claims := b.client.Resource(claimGVR).Namespace(b.namespace)
+	existing, err := claims.Get(ctx, name, metav1.GetOptions{})
+	if err == nil {
+		if existing.GetUID() == "" || !claimHasRootID(existing, r.ID) {
+			return "", "", errors.New("existing claim does not identify this root")
+		}
+		sandboxName, _, _ := unstructured.NestedString(existing.Object, "status", "sandbox", "name")
+		return string(existing.GetUID()), sandboxName, nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return "", "", err
+	}
 	obj := map[string]any{
 		"apiVersion": "extensions.agents.x-k8s.io/v1beta1",
 		"kind":       "SandboxClaim",
 		"metadata":   map[string]any{"name": name, "namespace": b.namespace, "labels": map[string]string{"sandbox.users.io/opencode-session": name}},
 		"spec": map[string]any{
-			"warmPoolRef":           map[string]string{"name": b.pool},
-			"additionalPodMetadata": map[string]any{"labels": map[string]string{"sandbox.users.io/opencode-session": name}},
-			"env": []any{
-				map[string]any{"name": "OPENCODE_PASSWORD", "value": worker.Secret(b.workerPassword, r.ID)},
-				map[string]any{"name": "OPENCODE_WORKER_ID", "value": r.ID},
-			},
+			"warmPoolRef": map[string]string{"name": b.pool},
+			"additionalPodMetadata": map[string]any{"labels": map[string]string{
+				"sandbox.users.io/root": r.ID,
+				"sandbox.users.io/opencode-session": name,
+			}},
 		},
 	}
 	raw, _ := json.Marshal(obj)
 	force := true
-	created, err := b.client.Resource(claimGVR).Namespace(b.namespace).Patch(ctx, name, types.ApplyPatchType, raw, metav1.PatchOptions{FieldManager: "opencode-coordinator", Force: &force})
+	created, err := claims.Patch(ctx, name, types.ApplyPatchType, raw, metav1.PatchOptions{FieldManager: "opencode-coordinator", Force: &force})
 	if err != nil {
 		return "", "", err
 	}
-	sandbox, _, _ := unstructured.NestedFieldNoCopy(created.Object, "status", "sandbox", "name")
-	return string(created.GetUID()), fmt.Sprint(sandbox), nil
+	sandbox, _, _ := unstructured.NestedString(created.Object, "status", "sandbox", "name")
+	return string(created.GetUID()), sandbox, nil
 }
 
 func (b *Bridge) ResolveReadyWorker(ctx context.Context, r session.Root) (string, string, string, string, error) {
 	if r.Generation == "" {
 		return "", "", r.ClaimUID, "", errors.New("worker generation has not been adopted")
 	}
-	ip, sandboxName, claimUID, err := b.ResolveWorkerPod(ctx, r)
+	pod, err := b.resolveWorkerPod(ctx, r)
 	if err != nil {
-		return "", "", claimUID, "", err
+		return "", "", pod.claimUID, "", err
 	}
-	generation, err := b.nativeReady(ctx, ip, r.ID, r.Generation)
+	generation, err := b.nativeReady(ctx, pod, r.ID, r.Generation)
 	if err != nil {
-		return "", sandboxName, claimUID, "", err
+		return "", pod.sandboxName, pod.claimUID, "", err
 	}
-	return ip, sandboxName, claimUID, generation, nil
+	return pod.ip, pod.sandboxName, pod.claimUID, generation, nil
 }
 
-func (b *Bridge) ResolveWorkerPod(ctx context.Context, r session.Root) (string, string, string, error) {
+type workerPod struct {
+	ip, sandboxName, sandboxUID, claimUID, podUID string
+	native                                        bool
+}
+
+func (b *Bridge) resolveWorkerPod(ctx context.Context, r session.Root) (workerPod, error) {
 	name := objectName(r.ID)
 	claim, err := b.client.Resource(claimGVR).Namespace(b.namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return "", "", "", err
+		return workerPod{}, err
+	}
+	nativeRoot, _, _ := unstructured.NestedString(claim.Object, "spec", "additionalPodMetadata", "labels", "sandbox.users.io/root")
+	if claim.GetUID() == "" || r.ClaimUID != "" && r.ClaimUID != string(claim.GetUID()) || !claimHasRootID(claim, r.ID) {
+		return workerPod{}, errors.New("claim identity changed")
 	}
 	claimUID := string(claim.GetUID())
-	if r.ClaimUID != "" && r.ClaimUID != claimUID {
-		return "", "", claimUID, errors.New("claim incarnation changed")
-	}
 	sandboxName, _, _ := unstructured.NestedString(claim.Object, "status", "sandbox", "name")
 	if sandboxName == "" {
-		return "", "", claimUID, errors.New("claim has no bound sandbox")
+		return workerPod{}, errors.New("claim has no bound sandbox")
 	}
 	sandbox, err := b.client.Resource(sandboxGVR).Namespace(b.namespace).Get(ctx, sandboxName, metav1.GetOptions{})
 	if err != nil {
-		return "", "", claimUID, err
+		return workerPod{}, err
+	}
+	if sandbox.GetUID() == "" || !ownedBy(sandbox, claim.GetUID(), "SandboxClaim") {
+		return workerPod{}, errors.New("sandbox is not owned by current claim")
 	}
 	mode, _, _ := unstructured.NestedString(sandbox.Object, "spec", "operatingMode")
 	if mode != "Running" {
-		return "", sandboxName, claimUID, errors.New("sandbox is not running")
+		return workerPod{}, errors.New("sandbox is not running")
 	}
 	pods, err := b.client.Resource(podGVR).Namespace(b.namespace).List(ctx, metav1.ListOptions{LabelSelector: Selector(name)})
 	if err != nil {
-		return "", "", claimUID, err
+		return workerPod{}, err
 	}
 	for _, pod := range pods.Items {
-		if pod.GetDeletionTimestamp() != nil || pod.GetLabels()["sandbox.users.io/opencode-session"] != name || !podReady(pod.Object) {
-			continue
-		}
-		owned := false
-		for _, owner := range pod.GetOwnerReferences() {
-			if owner.Controller != nil && *owner.Controller && owner.UID == sandbox.GetUID() {
-				owned = true
-				break
-			}
-		}
-		if !owned {
+		if pod.GetDeletionTimestamp() != nil || pod.GetLabels()["sandbox.users.io/opencode-session"] != name ||
+			nativeRoot != "" && pod.GetLabels()["sandbox.users.io/root"] != r.ID || !podReady(pod.Object) || pod.GetUID() == "" ||
+			!ownedBy(&pod, sandbox.GetUID(), "Sandbox") {
 			continue
 		}
 		ip, _, _ := unstructured.NestedString(pod.Object, "status", "podIP")
 		if ip != "" {
-			return ip, sandboxName, claimUID, nil
+			return workerPod{ip: ip, sandboxName: sandboxName, sandboxUID: string(sandbox.GetUID()), claimUID: claimUID, podUID: string(pod.GetUID()), native: nativeRoot != ""}, nil
 		}
 	}
-	return "", sandboxName, claimUID, errors.New("no ready pod for current claim")
+	return workerPod{}, errors.New("no ready pod for current claim")
 }
 
-func (b *Bridge) BootstrapWorker(ctx context.Context, r session.Root, ip string) (string, error) {
+func (b *Bridge) ResolveWorkerPod(ctx context.Context, r session.Root) (string, string, string, error) {
+	pod, err := b.resolveWorkerPod(ctx, r)
+	return pod.ip, pod.sandboxName, pod.claimUID, err
+}
+
+func (b *Bridge) BootstrapWorker(ctx context.Context, r session.Root, pod workerPod) (string, error) {
 	secret := worker.Secret(b.workerPassword, r.ID)
 	initCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(initCtx, http.MethodPost, "http://"+net.JoinHostPort(ip, worker.Port)+"/init", strings.NewReader(fmt.Sprintf(`{"id":%q,"source":%q}`, r.ID, r.Source)))
+	baseURL := "http://" + net.JoinHostPort(pod.ip, worker.Port)
+	if pod.native {
+		challengeReq, err := http.NewRequestWithContext(initCtx, http.MethodGet, baseURL+worker.BindingPath, nil)
+		if err != nil {
+			return "", err
+		}
+		challengeResp, err := b.httpClient.Do(challengeReq)
+		if err != nil {
+			return "", err
+		}
+		defer challengeResp.Body.Close()
+		if challengeResp.StatusCode != http.StatusNoContent || challengeResp.Header.Get(worker.PodUIDHeader) != pod.podUID {
+			return "", errors.New("worker binding challenge targeted another Pod")
+		}
+		binding := worker.Binding{RootID: r.ID, Role: "worker", Source: r.Source, Password: secret, PodUID: pod.podUID, Challenge: challengeResp.Header.Get(worker.BindingChallengeHeader), ExpiresAt: time.Now().Add(time.Minute)}
+		signed, err := b.workerSigner.Sign(binding)
+		if err != nil {
+			return "", err
+		}
+		body, err := json.Marshal(signed)
+		if err != nil {
+			return "", err
+		}
+		bindReq, err := http.NewRequestWithContext(initCtx, http.MethodPost, baseURL+worker.BindingPath, bytes.NewReader(body))
+		if err != nil {
+			return "", err
+		}
+		bindReq.Header.Set("content-type", "application/json")
+		bindResp, err := b.httpClient.Do(bindReq)
+		if err != nil {
+			return "", err
+		}
+		_ = bindResp.Body.Close()
+		if bindResp.StatusCode != http.StatusNoContent {
+			return "", fmt.Errorf("worker binding failed: %s", bindResp.Status)
+		}
+	}
+	req, err := http.NewRequestWithContext(initCtx, http.MethodPost, baseURL+"/init", strings.NewReader(fmt.Sprintf(`{"id":%q,"source":%q}`, r.ID, r.Source)))
 	if err != nil {
 		return "", err
 	}
@@ -280,6 +340,9 @@ func (b *Bridge) BootstrapWorker(ctx context.Context, r session.Root, ip string)
 	if resp.StatusCode != http.StatusNoContent {
 		return "", fmt.Errorf("worker initialization failed: %s", resp.Status)
 	}
+	if pod.native && resp.Header.Get(worker.PodUIDHeader) != pod.podUID {
+		return "", errors.New("worker initialization came from another Pod")
+	}
 	generation := resp.Header.Get(worker.GenerationHeader)
 	if generation == "" {
 		return "", errors.New("worker initialization returned no generation")
@@ -287,10 +350,10 @@ func (b *Bridge) BootstrapWorker(ctx context.Context, r session.Root, ip string)
 	return generation, nil
 }
 
-func (b *Bridge) nativeReady(ctx context.Context, ip, rootID, expected string) (string, error) {
+func (b *Bridge) nativeReady(ctx context.Context, pod workerPod, rootID, expected string) (string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://"+net.JoinHostPort(ip, worker.Port)+"/readyz", nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://"+net.JoinHostPort(pod.ip, worker.Port)+"/readyz", nil)
 	if err != nil {
 		return "", err
 	}
@@ -305,6 +368,9 @@ func (b *Bridge) nativeReady(ctx context.Context, ip, rootID, expected string) (
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
 		return "", fmt.Errorf("worker native readiness failed: %s", resp.Status)
+	}
+	if pod.native && resp.Header.Get(worker.PodUIDHeader) != pod.podUID {
+		return "", errors.New("worker readiness came from another Pod")
 	}
 	generation := resp.Header.Get(worker.GenerationHeader)
 	if generation == "" || expected != "" && generation != expected {
@@ -337,6 +403,9 @@ func (b *Bridge) SetClaimMode(ctx context.Context, r session.Root, mode string) 
 	sandbox, err := b.client.Resource(sandboxGVR).Namespace(b.namespace).Get(ctx, sandboxName, metav1.GetOptions{})
 	if err != nil {
 		return err
+	}
+	if sandbox.GetUID() == "" {
+		return errors.New("sandbox has no UID")
 	}
 	owned := false
 	for _, owner := range sandbox.GetOwnerReferences() {
@@ -407,7 +476,20 @@ func (b *Bridge) DeleteClaim(ctx context.Context, r session.Root) (bool, error) 
 	return false, nil
 }
 
+func ownedBy(obj *unstructured.Unstructured, uid types.UID, kind string) bool {
+	for _, owner := range obj.GetOwnerReferences() {
+		if owner.Controller != nil && *owner.Controller && owner.UID == uid && owner.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
 func claimHasRootID(claim *unstructured.Unstructured, id string) bool {
+	root, _, _ := unstructured.NestedString(claim.Object, "spec", "additionalPodMetadata", "labels", "sandbox.users.io/root")
+	if root == id {
+		return true
+	}
 	field, _, _ := unstructured.NestedFieldNoCopy(claim.Object, "spec", "env")
 	env, _ := field.([]any)
 	for _, entry := range env {

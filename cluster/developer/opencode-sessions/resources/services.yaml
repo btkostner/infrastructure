@@ -31,3 +31,7 @@ spec:
       port: 4096
       targetPort: http
       protocol: TCP
+    - name: catalog
+      port: 4098
+      targetPort: catalog
+      protocol: TCP

@@ -384,6 +384,60 @@ func TestGatewayForwardsConfiguredPTYHostInsteadOfClientHeader(t *testing.T) {
 	}
 }
 
+func TestWorkerProxyRejectsControlRequestsBeforeForwarding(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/bind" {
+			t.Errorf("worker received control request %s %s", r.Method, r.URL)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{cfg: Config{FrontPassword: "front-secret"}}
+	for _, tt := range []struct {
+		method, path string
+		upgrade      bool
+	}{
+		{method: http.MethodGet, path: "/healthz"},
+		{method: http.MethodGet, path: "/readyz"},
+		{method: http.MethodPost, path: "/init"},
+		{method: http.MethodGet, path: "/bind"},
+		{method: http.MethodPost, path: "/%62ind", upgrade: true},
+		{method: http.MethodPost, path: "/api/../bind/?directory=/workspace/project"},
+	} {
+		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
+			r := httptest.NewRequest(tt.method, tt.path, nil)
+			r.SetBasicAuth(worker.Username, h.cfg.FrontPassword)
+			if tt.upgrade {
+				r.Header.Set("Connection", "Upgrade")
+				r.Header.Set("Upgrade", "websocket")
+			}
+			w := httptest.NewRecorder()
+			h.proxyTo(w, r, target, "root-id", "generation-1")
+			if w.Code != http.StatusNotFound {
+				t.Fatalf("worker proxy status=%d, want 404", w.Code)
+			}
+			if tt.path == "/healthz" || tt.path == "/readyz" {
+				return // The gateway serves its own probes at these paths.
+			}
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != http.StatusNotFound {
+				t.Fatalf("gateway status=%d, want 404", w.Code)
+			}
+		})
+	}
+	r := httptest.NewRequest(http.MethodGet, "/api/bind", nil)
+	w := httptest.NewRecorder()
+	h.proxyTo(w, r, target, "root-id", "generation-1")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("application request status=%d, want 204", w.Code)
+	}
+}
+
 func TestStockWorktreePayloadAndBranchValidation(t *testing.T) {
 	var payload struct {
 		ProjectID string `json:"projectID"`
@@ -416,6 +470,141 @@ func TestSessionCreateIDFollowsPinnedOptionalSchema(t *testing.T) {
 	}
 	if _, err := sessionIDFromPayload(map[string]any{"id": 4}); err == nil {
 		t.Fatal("non-string session ID was accepted")
+	}
+}
+
+func TestWorktreeInventoryUsesWorkerProjectWithoutWaking(t *testing.T) {
+	dsn := os.Getenv("OPENCODE_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("OPENCODE_TEST_DATABASE_URL is not set")
+	}
+	ctx := t.Context()
+	admin, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(admin.Close)
+	const schema = "gateway_worktree_inventory_test"
+	if _, err = admin.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE; CREATE SCHEMA `+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = admin.Exec(context.Background(), `DROP SCHEMA IF EXISTS `+schema+` CASCADE`) })
+	config, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.ConnConfig.RuntimeParams["search_path"] = schema
+	db, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	store := session.New(db)
+	if err = store.Migrate(ctx, migrations.Initial); err != nil {
+		t.Fatal(err)
+	}
+
+	const source, seed = "https://example.invalid/source", "/workspace/project"
+	const projectID, otherProjectID = "worker-project-id", "other-worker-project-id"
+	prepare := func(root session.Root) string {
+		t.Helper()
+		nativeRoot := "/data/worktrees/" + root.ID
+		dir := nativeRoot + "/" + root.ID
+		if err := store.BindWorktree(ctx, root.ID, dir, nativeRoot); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	admit := func(key string) session.Root {
+		t.Helper()
+		root, err := store.AdmitWorktree(ctx, session.WorktreeAdmission{Source: source, Project: projectID, From: seed, Key: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+	projection := func(id, project, dir string) json.RawMessage {
+		return json.RawMessage(`{"data":{"id":"` + id + `","projectID":"` + project + `","location":{"directory":"` + dir + `"}}}`)
+	}
+	setState := func(root session.Root, state string) {
+		t.Helper()
+		if _, err := db.Exec(ctx, `UPDATE roots SET state=$2 WHERE id=$1`, root.ID, state); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const directID = "ses_direct_inventory"
+	if err = store.AdmitSessionCreate(ctx, source, seed, directID, []byte(`{"id":"ses_direct_inventory"}`)); err != nil {
+		t.Fatal(err)
+	}
+	direct, err := store.RootForSession(ctx, directID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directDir := prepare(direct)
+	if err = store.Bind(ctx, direct.ID, directID, "", directDir, projection(directID, projectID, directDir)); err != nil {
+		t.Fatal(err)
+	}
+	const forkID = "ses_inventory_fork"
+	if err = store.BindFork(ctx, direct.ID, forkID, directID, projection(forkID, projectID, directDir)); err != nil {
+		t.Fatal(err)
+	}
+	setState(direct, "parked")
+
+	explicitDir := prepare(admit("explicit"))
+	moved := admit("moved")
+	movedDir := prepare(moved)
+	const movedID = "ses_moved_inventory"
+	movedPayload := []byte(`{"id":"ses_moved_inventory"}`)
+	if _, _, err = store.ReserveSessionCreate(ctx, moved.ID, movedID, "", movedPayload); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Bind(ctx, moved.ID, movedID, "", movedDir, projection(movedID, otherProjectID, movedDir)); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"expiring", "expired"} {
+		root := admit(state)
+		prepare(root)
+		setState(root, state)
+	}
+	admit("unprepared")
+
+	h := &Handler{store: store, cfg: Config{FrontPassword: "secret"}, Nudge: func(rootID string) {
+		t.Fatalf("inventory nudged worker for root %q", rootID)
+	}}
+	check := func(project string, directories ...string) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, "/api/worktree?projectID="+url.QueryEscape(project), nil)
+		r.Header.Set("Authorization", basic("opencode", "secret"))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		var got []map[string]string
+		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/json" ||
+			json.Unmarshal(w.Body.Bytes(), &got) != nil || got == nil || len(got) != len(directories) {
+			t.Fatalf("inventory for %q = %d %s, want JSON array containing %v", project, w.Code, w.Body, directories)
+		}
+		want := make(map[string]bool, len(directories))
+		for _, dir := range directories {
+			want[dir] = true
+		}
+		for _, item := range got {
+			if len(item) != 1 || !want[item["directory"]] {
+				t.Fatalf("unexpected inventory entry for %q: %v", project, item)
+			}
+			delete(want, item["directory"])
+		}
+	}
+	check(projectID, directDir, explicitDir)
+	check(otherProjectID, movedDir)
+	check(seed)
+	check("unknown-project")
+
+	if got := admit("moved"); got.ID != moved.ID {
+		t.Fatalf("inventory changed explicit admission identity: replay root %q, want %q", got.ID, moved.ID)
+	}
+	got, err := store.Root(ctx, direct.ID)
+	if err != nil || got.State != "parked" || got.Project != seed {
+		t.Fatalf("inventory changed the parked root: %+v, %v", got, err)
 	}
 }
 

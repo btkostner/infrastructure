@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -23,9 +24,10 @@ import (
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/platform"
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/session"
 	"github.com/btkostner/infrastructure/images/opencode-sessions/internal/worker"
+	"github.com/jackc/pgx/v5"
 )
 
-type Config struct{ FrontURL, FrontPassword, WorkerMaster, Projects, PilotURL string }
+type Config struct{ FrontURL, ProjectCatalogURL, FrontPassword, WorkerMaster, Projects, PilotURL string }
 type Handler struct {
 	store         *session.Store
 	bridge        *platform.Bridge
@@ -33,6 +35,7 @@ type Handler struct {
 	client        *http.Client
 	sources       map[string]string
 	notifications *notificationGateway
+	Nudge         func(string)
 }
 
 func New(store *session.Store, b *platform.Bridge, c Config) *Handler {
@@ -46,6 +49,7 @@ const pollInterval = 250 * time.Millisecond
 
 var resourceID = regexp.MustCompile(`^/api/(?:experimental/)?(blob|pty|persistent-pty|shell)/([^/]+)`)
 var sessionPath = regexp.MustCompile(`^/api/(?:experimental/)?session/([^/]+)`)
+var sessionTerminalPath = regexp.MustCompile(`^/api/experimental/session/[^/]+/terminal$`)
 var ptyConnectPath = regexp.MustCompile(`^/api/(?:pty|experimental/persistent-pty)/[A-Za-z0-9_-]+/connect$`)
 var ptyConnectTokenPath = regexp.MustCompile(`^/api/(?:pty|experimental/persistent-pty)/[A-Za-z0-9_-]+/connect-token$`)
 
@@ -62,6 +66,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if isWorkerControlPath(r.URL.EscapedPath()) {
+		http.NotFound(w, r)
 		return
 	}
 	if !validRoutePath(r.URL) {
@@ -98,6 +106,10 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request, ticketOnly bool)
 		h.listActive(w, r)
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, startupPathPrefix) {
+		h.startupEvents(w, r, strings.TrimPrefix(r.URL.Path, startupPathPrefix))
+		return
+	}
 	if r.URL.Path == "/api/event" {
 		if r.Method == http.MethodGet {
 			h.events(w, r)
@@ -116,7 +128,16 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request, ticketOnly bool)
 			return
 		}
 	}
-	if r.URL.Path == "/api/session" && r.Method != http.MethodGet && r.Method != http.MethodPost {
+	if r.URL.Path == "/api/session" && r.Method == http.MethodGet {
+		directory, err := directoryOf(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		h.front(w, r, directory, false)
+		return
+	}
+	if r.URL.Path == "/api/session" && r.Method != http.MethodPost {
 		http.Error(w, "unsupported session collection operation", http.StatusNotImplemented)
 		return
 	}
@@ -141,14 +162,37 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request, ticketOnly bool)
 	m := sessionPath.FindStringSubmatch(r.URL.Path)
 	var owner session.Root
 	var resourceGeneration string
+	var sessionState string
+	sessionDelete := len(m) > 1 && r.Method == http.MethodDelete && r.URL.Path == "/api/session/"+m[1]
+	var deletePending bool
 	if len(m) > 1 {
-		if r.Method == http.MethodDelete && r.URL.Path == "/api/session/"+m[1] {
-			owner, err = h.store.ResolveSessionForDelete(r.Context(), m[1])
-		} else {
-			owner, err = h.store.ResolveSession(r.Context(), m[1])
-		}
-		if err != nil {
-			http.Error(w, "unknown session", http.StatusNotFound)
+		owner, sessionState, deletePending, err = h.store.SessionRoute(r.Context(), m[1])
+		switch {
+		case err == nil && sessionDelete:
+			h.deleteSession(w, r, owner, m[1], directory, sessionState, deletePending)
+			return
+		case err == nil && (deletePending || sessionState == "deleted" || sessionState == "retired" || owner.State == "expiring" || owner.State == "expired"):
+			http.Error(w, "session is deleted", http.StatusGone)
+			return
+		case err == nil:
+		case errors.Is(err, pgx.ErrNoRows) && !ticketOnly:
+			primary, primaryErr := h.primarySession(r.Context(), http.MethodGet, m[1], nil)
+			if primaryErr != nil {
+				http.Error(w, "native primary session lookup failed", http.StatusBadGateway)
+				return
+			}
+			if primary == nil {
+				http.NotFound(w, r)
+				return
+			}
+			if directory != "" && path.Clean(primary.Location.Directory) != directory {
+				http.Error(w, "session and directory conflict", http.StatusConflict)
+				return
+			}
+			h.front(w, r, "", false)
+			return
+		case err != nil:
+			http.Error(w, "session ownership unavailable", http.StatusServiceUnavailable)
 			return
 		}
 	}
@@ -182,16 +226,8 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request, ticketOnly bool)
 		_, _ = w.Write(projection)
 		return
 	}
-	if r.URL.Path == "/api/session/active" && r.Method == http.MethodGet && owner.ID == "" {
-		h.listActive(w, r)
-		return
-	}
 	if r.URL.Path == "/api/worktree" && r.Method == http.MethodGet && owner.ID == "" {
 		h.worktrees(w, r)
-		return
-	}
-	if r.URL.Path == "/api/session" && r.Method == http.MethodPost {
-		h.createSession(w, r, directory)
 		return
 	}
 	if id := resourceID.FindStringSubmatch(r.URL.Path); len(id) == 3 {
@@ -232,14 +268,7 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request, ticketOnly bool)
 		return
 	}
 	var mutation *session.Operation
-	if r.Method == http.MethodDelete && len(m) > 1 && r.URL.Path == "/api/session/"+m[1] {
-		op, e := h.store.RequestSessionDelete(r.Context(), owner.ID, m[1], r.URL.Path)
-		if e != nil {
-			http.Error(w, e.Error(), http.StatusConflict)
-			return
-		}
-		mutation = &op
-	} else if !isReadOnlyMethod(r.Method) {
+	if !isReadOnlyMethod(r.Method) {
 		body, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
 		if e != nil {
 			http.Error(w, "invalid mutation body", 400)
@@ -286,19 +315,7 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request, ticketOnly bool)
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
-		if mutation.Kind == "delete" {
-			op, e := h.waitOperation(r.Context(), mutation.ID)
-			if e != nil {
-				http.Error(w, "session deletion is pending", http.StatusServiceUnavailable)
-				return
-			}
-			if op.Status == nil || (*op.Status < 200 || *op.Status >= 300) && *op.Status != http.StatusNotFound {
-				http.Error(w, "native session deletion failed", http.StatusBadGateway)
-				return
-			}
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
+		h.nudge(owner.ID)
 	}
 	current, err := h.store.Root(r.Context(), owner.ID)
 	if err != nil {
@@ -520,10 +537,11 @@ func (h *Handler) createWorktree(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	root, err := h.store.AdmitWorktree(r.Context(), session.WorktreeAdmission{
+	admission := session.WorktreeAdmission{
 		Source: source, Project: input.ProjectID, From: input.From, Branch: input.Branch, Key: key,
 		AllowLegacyReplay: input.From == h.seedDirectory(),
-	})
+	}
+	root, err := h.store.AdmitWorktree(r.Context(), admission)
 	if errors.Is(err, session.ErrMutationConflict) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
@@ -532,6 +550,7 @@ func (h *Handler) createWorktree(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "worktree admission unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	h.nudge(root.ID)
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	for {
@@ -698,12 +717,24 @@ func (h *Handler) ReconcileWork(ctx context.Context, root session.Root) error {
 			if claimed.Method == http.MethodPatch {
 				if match := sessionPath.FindStringSubmatch(claimed.Path); len(match) > 1 {
 					snapshot, e := h.native(ctx, ip, http.MethodGet, "/api/session/"+url.PathEscape(match[1]), nil, root.ID, generation, password)
-					if e == nil {
-						projection, readErr := io.ReadAll(snapshot.Body)
-						snapshot.Body.Close()
-						if readErr == nil && snapshot.StatusCode == http.StatusOK {
-							_ = h.store.RefreshSessionProjection(ctx, root.ID, match[1], projection)
+					if e != nil {
+						if retryErr := h.store.RetrySessionPatch(ctx, claimed); retryErr != nil {
+							return errors.Join(e, retryErr)
 						}
+						continue
+					}
+					projection, readErr := io.ReadAll(snapshot.Body)
+					snapshotStatus := snapshot.StatusCode
+					snapshot.Body.Close()
+					if readErr != nil || snapshotStatus != http.StatusOK {
+						retryErr := h.store.RetrySessionPatch(ctx, claimed)
+						if retryErr != nil {
+							return errors.Join(readErr, retryErr)
+						}
+						continue
+					}
+					if err = h.store.RefreshSessionProjection(ctx, root.ID, match[1], projection); err != nil {
+						return errors.Join(err, h.store.RetrySessionPatch(ctx, claimed))
 					}
 				}
 			}
@@ -788,7 +819,7 @@ func (h *Handler) rememberCreatedResource(ctx context.Context, rootID, generatio
 	switch {
 	case strings.HasPrefix(requestPath, "/api/experimental/blob"):
 		kind = "blob"
-	case strings.HasPrefix(requestPath, "/api/experimental/persistent-pty/"):
+	case sessionTerminalPath.MatchString(requestPath) || strings.HasPrefix(requestPath, "/api/experimental/persistent-pty/"):
 		kind = "persistent-pty"
 	case strings.HasPrefix(requestPath, "/api/pty"):
 		kind = "pty"
@@ -879,11 +910,15 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request, director
 				http.Error(w, idErr.Error(), http.StatusBadRequest)
 				return
 			}
+			if conflictErr := h.checkPrimarySessionID(r.Context(), sessionID); conflictErr != nil {
+				writeSessionCreateError(w, conflictErr)
+				return
+			}
 			payload["id"] = sessionID
 			payload["location"] = map[string]any{"directory": directory}
 			raw, marshalErr := json.Marshal(payload)
 			if marshalErr != nil {
-				http.Error(w, "invalid session payload", 400)
+				http.Error(w, "invalid session payload", http.StatusBadRequest)
 				return
 			}
 			if admitErr := h.store.AdmitSessionCreate(r.Context(), source, directory, sessionID, raw); admitErr != nil {
@@ -897,11 +932,12 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request, director
 				}
 				return
 			}
-			root, err = h.store.RootForSession(r.Context(), sessionID)
+			root, err = h.store.ResolveSession(r.Context(), sessionID)
 			if err != nil {
 				http.Error(w, "session admission unavailable", http.StatusServiceUnavailable)
 				return
 			}
+			h.nudge(root.ID)
 			h.finishDirectSessionCreate(w, r, root, sessionID)
 			return
 		}
@@ -911,6 +947,10 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request, director
 		return
 	}
 	if parentID != "" {
+		if directory != "" && path.Clean(directory) != path.Clean(root.Directory) {
+			http.Error(w, "session and directory conflict", http.StatusConflict)
+			return
+		}
 		p, e := h.store.ResolveSession(r.Context(), parentID)
 		if e != nil || p.ID != root.ID {
 			http.Error(w, "parent belongs to another root", 409)
@@ -920,6 +960,10 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request, director
 	sessionID, err := sessionIDFromPayload(payload)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if conflictErr := h.checkPrimarySessionID(r.Context(), sessionID); conflictErr != nil {
+		writeSessionCreateError(w, conflictErr)
 		return
 	}
 	payload["id"] = sessionID
@@ -938,6 +982,7 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request, director
 		http.Error(w, err.Error(), 409)
 		return
 	}
+	h.nudge(root.ID)
 	if reservation == "ready" {
 		status, body, contentType, e := h.store.SessionCreateResult(r.Context(), sessionID)
 		if e != nil {
@@ -945,9 +990,15 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request, director
 			return
 		}
 		if status > 0 {
+			if status >= 200 && status < 300 && !h.writeCatalogPublication(w, r.Context(), sessionID) {
+				return
+			}
 			w.Header().Set("Content-Type", contentType)
 			w.WriteHeader(status)
 			_, _ = w.Write(body)
+			return
+		}
+		if !h.writeCatalogPublication(w, r.Context(), sessionID) {
 			return
 		}
 		h.nativeSession(w, r, root, sessionID, http.MethodGet, "/api/session/"+url.PathEscape(sessionID), nil)
@@ -964,6 +1015,9 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request, director
 	}
 	if status == 0 {
 		http.Error(w, "session creation result is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if status >= 200 && status < 300 && !h.writeCatalogPublication(w, r.Context(), sessionID) {
 		return
 	}
 	w.Header().Set("Content-Type", contentType)
@@ -1032,6 +1086,9 @@ func (h *Handler) finishDirectSessionCreate(w http.ResponseWriter, r *http.Reque
 		writeSessionCreateError(w, err)
 		return
 	}
+	if status >= 200 && status < 300 && !h.writeCatalogPublication(w, r.Context(), sessionID) {
+		return
+	}
 	w.Header().Set("Content-Type", contentType)
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
@@ -1044,6 +1101,9 @@ func writeSessionCreateError(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, session.ErrSessionWorktreeFailed) {
 		status = http.StatusBadGateway
+	}
+	if errors.Is(err, errPrimarySessionConflict) || errors.Is(err, session.ErrMutationConflict) {
+		status = http.StatusConflict
 	}
 	http.Error(w, err.Error(), status)
 }
@@ -1070,6 +1130,57 @@ func (h *Handler) nativeSession(w http.ResponseWriter, r *http.Request, root ses
 	}
 	defer resp.Body.Close()
 	copyResponse(w, resp)
+}
+
+func (h *Handler) deleteSession(w http.ResponseWriter, r *http.Request, owner session.Root, id, directory, state string, pending bool) {
+	if directory != "" && owner.Directory != "" && path.Clean(owner.Directory) != directory {
+		http.Error(w, "session and directory conflict", http.StatusConflict)
+		return
+	}
+	ctx := r.Context()
+	var op session.Operation
+	var err error
+	if pending || state == "deleted" || state == "retired" || owner.State == "expiring" || owner.State == "expired" {
+		op, err = h.store.SessionDeleteOperation(ctx, owner.ID, id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			http.Error(w, "session is deleted", http.StatusGone)
+			return
+		}
+	} else {
+		op, err = h.store.RequestSessionDelete(ctx, owner.ID, id, r.URL.Path)
+		if err != nil {
+			http.Error(w, "session deletion could not be queued", http.StatusConflict)
+			return
+		}
+	}
+	if err != nil {
+		http.Error(w, "session deletion receipt unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if op.State != "done" {
+		if err := h.store.Wake(ctx, owner.ID); err != nil {
+			http.Error(w, "session deletion is pending", http.StatusServiceUnavailable)
+			return
+		}
+		h.nudge(owner.ID)
+		op, err = h.waitOperation(ctx, op.ID)
+		if err != nil {
+			http.Error(w, "session deletion is pending", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	if op.Status == nil || (*op.Status < 200 || *op.Status >= 300) && *op.Status != http.StatusNotFound {
+		http.Error(w, "native session deletion failed", http.StatusBadGateway)
+		return
+	}
+	if owner.State != "expired" {
+		h.nudge(owner.ID)
+	}
+	if err := h.store.PublishSessionTombstone(ctx, id, h.applyPrimaryCatalog); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		http.Error(w, "native primary session deletion is pending", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) waitOperation(ctx context.Context, id string) (session.Operation, error) {
@@ -1172,21 +1283,10 @@ func (h *Handler) listActive(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": active})
 }
 func (h *Handler) worktrees(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "worktree mutation requires a supported durable operation", http.StatusNotImplemented)
-		return
-	}
-	project := r.URL.Query().Get("projectID")
-	roots, err := h.store.Roots(r.Context())
+	list, err := h.store.ListWorktreeDirectories(r.Context(), r.URL.Query().Get("projectID"))
 	if err != nil {
-		http.Error(w, err.Error(), 503)
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
-	}
-	list := make([]map[string]string, 0)
-	for _, root := range roots {
-		if root.Project == project && root.State != "expiring" && root.Phase == "prepared" && root.Directory != "" {
-			list = append(list, map[string]string{"directory": root.Directory})
-		}
 	}
 	writeJSON(w, http.StatusOK, list)
 }
@@ -1218,8 +1318,13 @@ func (h *Handler) front(w http.ResponseWriter, r *http.Request, directory string
 	}
 	if directory != "" {
 		q := req.URL.Query()
-		q.Set("location[directory]", directory)
-		q.Del("directory")
+		if r.Method == http.MethodGet && r.URL.Path == "/api/session" {
+			q.Set("directory", directory)
+			q.Del("location[directory]")
+		} else {
+			q.Set("location[directory]", directory)
+			q.Del("directory")
+		}
 		req.URL.RawQuery = q.Encode()
 	}
 	resp, err := h.client.Do(req)
@@ -1269,6 +1374,11 @@ func (h *Handler) proxy(w http.ResponseWriter, r *http.Request, ip, rootID, gene
 }
 
 func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, target *url.URL, rootID, generation string) {
+	if isWorkerControlPath(r.URL.EscapedPath()) {
+		http.NotFound(w, r)
+		return
+	}
+	observeTerminals := r.Method == http.MethodGet && sessionTerminalPath.MatchString(r.URL.Path)
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.SetURL(target)
@@ -1279,6 +1389,9 @@ func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, target *url.UR
 			req.Out.Header.Del("X-OpenCode-Directory")
 			req.Out.Header.Del("X-Forwarded-Authorization")
 			req.Out.Header.Del(worker.TrustedHostHeader)
+			if observeTerminals {
+				req.Out.Header.Del("Accept-Encoding")
+			}
 			if isPTYTerminalRequest(req.In) && isAllowedPTYOrigin(req.In, h.cfg.PilotURL) {
 				if host, err := originHost(h.cfg.PilotURL); err == nil {
 					req.Out.Header.Set(worker.TrustedHostHeader, host)
@@ -1292,6 +1405,38 @@ func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, target *url.UR
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "owned worker unavailable", http.StatusBadGateway)
 		},
+	}
+	if observeTerminals {
+		proxy.ModifyResponse = func(resp *http.Response) error {
+			if resp.StatusCode != http.StatusOK {
+				return nil
+			}
+			const maxTerminalInventory = 4 << 20
+			body, err := io.ReadAll(io.LimitReader(resp.Body, maxTerminalInventory+1))
+			resp.Body.Close()
+			if err != nil {
+				return err
+			}
+			if len(body) > maxTerminalInventory {
+				return errors.New("terminal list exceeds the response size limit")
+			}
+			var list struct {
+				Data []struct{ ID string `json:"id"` } `json:"data"`
+			}
+			if err := json.Unmarshal(body, &list); err != nil {
+				return err
+			}
+			for _, terminal := range list.Data {
+				if terminal.ID == "" {
+					return errors.New("terminal list is missing a resource ID")
+				}
+				if err := h.store.RememberResource(r.Context(), "persistent-pty", terminal.ID, rootID, generation); err != nil {
+					return err
+				}
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(body))
+			return nil
+		}
 	}
 	proxy.ServeHTTP(w, r)
 }
@@ -1322,6 +1467,9 @@ func (h *Handler) nativeRequest(ctx context.Context, ip, method, p string, body 
 	req, err := http.NewRequestWithContext(ctx, method, "http://"+ip+":"+worker.Port+p, reader)
 	if err != nil {
 		return nil, err
+	}
+	if isWorkerControlPath(req.URL.EscapedPath()) {
+		return nil, errors.New("gateway cannot forward a worker control request")
 	}
 	req.SetBasicAuth(worker.Username, password)
 	req.Header.Set(worker.GenerationHeader, generation)
@@ -1379,11 +1527,8 @@ func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	go func() { _, _ = io.Copy(eventWriter{write: write}, front.Body); cancel() }()
-	type attached struct {
-		generation string
-		cancel     context.CancelFunc
-	}
-	seen := map[string]attached{}
+	seen := map[string]eventAttachment{}
+	exited := make(chan eventStreamExit)
 	for {
 		roots, e := h.store.Roots(ctx)
 		current := map[string]bool{}
@@ -1393,21 +1538,25 @@ func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				current[root.ID] = true
+				if !eventWorkerNeedsResolution(root, seen) {
+					continue
+				}
 				ip, _, _, generation, e := h.bridge.ResolveReadyWorker(ctx, root)
-				if e != nil {
+				if e != nil || root.Generation == "" || root.Generation != generation {
 					continue
 				}
-				if root.Generation == "" || root.Generation != generation {
-					continue
-				}
-				if old, ok := seen[root.ID]; ok && old.generation == generation {
-					continue
-				} else if ok {
+				if old, ok := seen[root.ID]; ok {
 					old.cancel()
 				}
 				child, stop := context.WithCancel(ctx)
-				seen[root.ID] = attached{generation: generation, cancel: stop}
-				go h.workerEvents(child, r, root, ip, generation, write)
+				seen[root.ID] = eventAttachment{generation: generation, cancel: stop}
+				go func(root session.Root, ip, generation string, child context.Context) {
+					h.workerEvents(child, r, root, ip, generation, write)
+					select {
+					case exited <- eventStreamExit{rootID: root.ID, generation: generation}:
+					case <-child.Done():
+					}
+				}(root, ip, generation, child)
 			}
 		}
 		for rootID, old := range seen {
@@ -1422,6 +1571,8 @@ func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 				old.cancel()
 			}
 			return
+		case exit := <-exited:
+			detachEventWorker(seen, exit.rootID, exit.generation)
 		case <-time.After(time.Second):
 		}
 	}
@@ -1430,6 +1581,31 @@ func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 type eventWriter struct{ write func([]byte) }
 
 func (w eventWriter) Write(data []byte) (int, error) { w.write(data); return len(data), nil }
+
+type eventAttachment struct {
+	generation string
+	cancel     context.CancelFunc
+}
+
+type eventStreamExit struct {
+	rootID     string
+	generation string
+}
+
+func eventWorkerNeedsResolution(root session.Root, seen map[string]eventAttachment) bool {
+	current, ok := seen[root.ID]
+	return !ok || root.Generation == "" || current.generation != root.Generation
+}
+
+func detachEventWorker(seen map[string]eventAttachment, rootID, generation string) bool {
+	current, ok := seen[rootID]
+	if !ok || current.generation != generation {
+		return false
+	}
+	current.cancel()
+	delete(seen, rootID)
+	return true
+}
 
 func (h *Handler) workerEvents(ctx context.Context, browser *http.Request, root session.Root, ip, generation string, write func([]byte)) {
 	q := browser.URL.Query()
@@ -1703,4 +1879,22 @@ func directoryOf(r *http.Request) (string, error) {
 		}
 	}
 	return first, nil
+}
+func (h *Handler) nudge(rootID string) {
+	if h.Nudge != nil && rootID != "" {
+		h.Nudge(rootID)
+	}
+}
+
+func isWorkerControlPath(escapedPath string) bool {
+	decoded, err := url.PathUnescape(escapedPath)
+	if err != nil {
+		return false
+	}
+	segment, _, _ := strings.Cut(strings.TrimPrefix(path.Clean(decoded), "/"), "/")
+	switch "/" + segment {
+	case "/healthz", "/readyz", "/init", worker.BindingPath:
+		return true
+	}
+	return false
 }

@@ -20,7 +20,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: worker
-          image: ghcr.io/btkostner/opencode-sessions-worker:sha-04648783343108078e5cbb3902199cee3f50034f
+          image: ghcr.io/btkostner/opencode-sessions-worker:sha-7ec4e24981998a51f37d8bd6c49f37cc2458afb9
           imagePullPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false
@@ -55,6 +55,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            - name: OPENCODE_WORKER_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: OPENCODE_WORKER_BIND_PUBLIC_KEY
+              value: kpm7qJksSm2jAR_nwkiJN8_y2_Lf_y5L97wLttZypPQ
             - name: HOME
               value: /data
             - name: XDG_CONFIG_HOME
