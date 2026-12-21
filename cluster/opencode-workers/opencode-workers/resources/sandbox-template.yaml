@@ -1,0 +1,86 @@
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: opencode-worker
+spec:
+  envVarsInjectionPolicy: Allowed
+  networkPolicyManagement: Unmanaged
+  podTemplate:
+    metadata:
+      labels:
+        app: opencode-worker
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: ghcr.io/btkostner/opencode-sessions-worker:sha-7ec4e24981998a51f37d8bd6c49f37cc2458afb9
+          imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          command:
+            - /worker-entrypoint.sh
+          ports:
+            - name: bootstrap
+              containerPort: 4097
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: bootstrap
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: bootstrap
+            periodSeconds: 10
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+          env:
+            - name: OPENCODE_WORKER_BIND_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: OPENCODE_WORKER_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: OPENCODE_WORKER_BIND_PUBLIC_KEY
+              value: kpm7qJksSm2jAR_nwkiJN8_y2_Lf_y5L97wLttZypPQ
+            - name: HOME
+              value: /data
+            - name: XDG_CONFIG_HOME
+              value: /data/.config
+            - name: XDG_DATA_HOME
+              value: /data/.local/share
+            - name: XDG_STATE_HOME
+              value: /data/.local/state
+            - name: OPENCODE_DISABLE_AUTOUPDATE
+              value: "true"
+          volumeMounts:
+            - name: session-data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: session-data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: ceph-opencode-session
+        resources:
+          requests:
+            storage: 20Gi

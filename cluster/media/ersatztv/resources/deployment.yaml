@@ -20,7 +20,7 @@ spec:
     spec:
       containers:
         - name: ersatztv
-          image: docker.io/jasongdove/ersatztv:latest-vaapi
+          image: docker.io/ersatztv/legacy:v26.14.0
           imagePullPolicy: Always
           ports:
             - containerPort: 8409
@@ -52,6 +52,8 @@ spec:
           env:
             - name: TZ
               value: America/Los_Angeles
+            - name: ETV_CONFIG_FOLDER
+              value: /root/.local/share/ersatztv
           volumeMounts:
             - name: config
               mountPath: /root/.local/share/ersatztv

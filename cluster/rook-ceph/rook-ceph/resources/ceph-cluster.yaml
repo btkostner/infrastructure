@@ -5,12 +5,17 @@ metadata:
   namespace: rook-ceph
 spec:
   cephConfig:
+    mgr:
+      # Ceph 21.2.0 leaks cached Python objects (ceph/ceph#73338).
+      mgr_map_cache_enabled: "false"
     global:
+      mon_target_pg_per_osd: "100"
+      mon_max_pg_per_osd: "250"
       mon_warn_on_pool_no_redundancy: "false"
       bluestore_slow_ops_warn_threshold: "10"
       bluestore_slow_ops_warn_lifetime: "86400"
   cephVersion:
-    image: quay.io/ceph/ceph:v20.2.4
+    image: quay.io/ceph/ceph:v21.2.0
   continueUpgradeAfterChecksEvenIfNotHealthy: false
   security:
     cephx:
@@ -52,6 +57,8 @@ spec:
         cpu: "500m"
         memory: "512Mi"
     mgr:
+      limits:
+        memory: "4Gi"
       requests:
         cpu: "500m"
         memory: "512Mi"

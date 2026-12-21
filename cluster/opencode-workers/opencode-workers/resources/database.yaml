@@ -1,0 +1,23 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: opencode-sessions-db
+spec:
+  instances: 1
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.6-standard-trixie
+  storage:
+    storageClass: ceph-safe-block
+    size: 10Gi
+  bootstrap:
+    initdb:
+      database: opencode_sessions
+      owner: opencode
+      secret:
+        name: opencode-sessions-db-auth
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi

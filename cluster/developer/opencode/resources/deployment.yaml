@@ -25,24 +25,39 @@ spec:
         fsGroup: 1001
       containers:
         - name: opencode
-          image: ghcr.io/btkostner/opencode:ubuntu
+          image: ghcr.io/btkostner/opencode:2.4.5
           imagePullPolicy: Always
           ports:
             - containerPort: 4096
               name: http
               protocol: TCP
+          startupProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - 'exec curl -fsS --max-time 2 --user "opencode:$OPENCODE_PASSWORD" http://127.0.0.1:4096/api/info'
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 60
           readinessProbe:
-            httpGet:
-              path: /global/health
-              port: 4096
+            exec:
+              command:
+                - sh
+                - -ec
+                - 'exec curl -fsS --max-time 2 --user "opencode:$OPENCODE_PASSWORD" http://127.0.0.1:4096/api/info'
             initialDelaySeconds: 10
             periodSeconds: 10
+            timeoutSeconds: 3
           livenessProbe:
-            httpGet:
-              path: /global/health
-              port: 4096
+            exec:
+              command:
+                - sh
+                - -ec
+                - 'exec curl -fsS --max-time 2 --user "opencode:$OPENCODE_PASSWORD" http://127.0.0.1:4096/api/info'
             initialDelaySeconds: 30
             periodSeconds: 30
+            timeoutSeconds: 3
           resources:
             requests:
               cpu: 100m
@@ -60,6 +75,11 @@ spec:
               value: /workspace/.config/gh
             - name: OPENCODE_DISABLE_AUTOUPDATE
               value: "true"
+            - name: OPENCODE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-config
+                  key: password
             - name: OPENCODE_CONFIG_CONTENT
               valueFrom:
                 secretKeyRef:

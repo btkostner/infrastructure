@@ -4,7 +4,7 @@ This cluster uses [Rook Ceph](https://rook.io) to provide distributed storage ac
 
 ## Ceph Cluster
 
-The Ceph cluster is deployed via the `rook-ceph` Helm chart (v1.20.9) in the `rook-ceph` namespace. It uses all available nodes and devices automatically.
+The Ceph cluster runs `quay.io/ceph/ceph:v21.2.0` (Umbrella) and is deployed via the `rook-ceph` Helm chart (v1.21.3) in the `rook-ceph` namespace. It uses all available nodes and devices automatically.
 
 | Component      | Count              | Resources                |
 | -------------- | ------------------ | ------------------------ |
@@ -15,13 +15,17 @@ The Ceph cluster is deployed via the `rook-ceph` Helm chart (v1.20.9) in the `ro
 Key features enabled:
 
 - **Dashboard** — accessible via HTTP route for cluster monitoring
-- **Monitoring** — Prometheus metrics are exported; the chart's `monitoring.enabled` value also generates the namespace-scoped ServiceMonitor RBAC used by the operator.
+- **Monitoring** — Prometheus metrics are exported; the chart's `monitoring.enabled` value also generates the namespace-scoped ServiceMonitor RBAC used by the operator. Rook alone owns the manager ServiceMonitor, preserving its `cluster=rook-ceph` relabeling required by the Ceph dashboards; do not add a duplicate Git-managed monitor.
 - **Disk prediction** — the `diskprediction_local` module is enabled for drive health forecasting
 - **PG autoscaler** — automatically tunes placement group counts
 - **CSI read affinity** — reads are served from the closest OSD based on topology
 - **Discovery daemon** — automatically detects new devices
 
 The Ceph cluster data directory is stored at `/var/lib/rook` on each node.
+
+Global `mon_target_pg_per_osd: "100"` and `mon_max_pg_per_osd: "250"` preserve the pre-Umbrella placement group targets instead of adopting Umbrella's increased defaults. The toolbox uses the matching Ceph v21.2.0 client image while retaining its existing Deployment identity and upstream configuration/keyring watcher.
+
+The existing CSI `keyType: aes`, daemon and CSI key generation 2, and allowed ciphers `aes,aes256k` remain unchanged. AES key/cipher changes are deferred until Talos provides a newer kernel than 6.18; this Ceph upgrade does not change the kernel or rotate keys.
 
 ### OSD Maintenance
 
