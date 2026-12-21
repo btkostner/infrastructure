@@ -12,11 +12,6 @@ helmCharts:
     namespace: developer
     version: 1.1.0
     includeCRDs: true
-    valuesInline:
-      kmcp:
-        enabled: true
-      substrate:
-        enabled: false
   - name: kagent
     repo: oci://ghcr.io/kagent-dev/kagent/helm
     releaseName: kagent
