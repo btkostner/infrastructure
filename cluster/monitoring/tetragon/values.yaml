@@ -1,0 +1,28 @@
+crds:
+  # Let Argo CD apply the CRDs rather than waiting for the operator to create them.
+  installMethod: helm
+
+# Talos 1.12+ requires exposing the host tracefs to the agent.
+extraHostPathMounts:
+  - name: sys-kernel-tracing
+    mountPath: /sys/kernel/tracing
+    readOnly: false
+
+export:
+  mode: stdout
+
+rthooks:
+  enabled: false
+
+tetragon:
+  grpc:
+    address: unix:///var/run/tetragon/tetragon.sock
+  prometheus:
+    metricsLabelFilter: namespace,workload
+    serviceMonitor:
+      enabled: true
+
+tetragonOperator:
+  prometheus:
+    serviceMonitor:
+      enabled: true
