@@ -6,7 +6,9 @@ spec:
   hostnames:
     - albums.btkostner.network
   parentRefs:
-    - name: internal-gateway
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: internal-gateway
       namespace: networking
   rules:
     - matches:
@@ -39,5 +41,8 @@ spec:
             remove:
               - Access-Control-Allow-Origin
       backendRefs:
-        - name: immich-public-proxy
+        - group: ""
+          kind: Service
+          name: immich-public-proxy
           port: 3000
+          weight: 1
