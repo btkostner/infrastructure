@@ -50,54 +50,54 @@ resources:
 
   # Cert Manager
   # renovate: datasource=github-releases depName=cert-manager/cert-manager
-  - https://github.com/cert-manager/cert-manager/releases/download/v1.21.1/cert-manager.crds.yaml
+  - https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.crds.yaml
 
   # Velero
   # renovate: datasource=github-tags depName=vmware-tanzu/velero
-  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.18.0/config/crd/v1/bases/velero.io_backuprepositories.yaml
+  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.19.0/config/crd/v1/bases/velero.io_backuprepositories.yaml
   # renovate: datasource=github-tags depName=vmware-tanzu/velero
-  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.18.0/config/crd/v1/bases/velero.io_backups.yaml
+  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.19.0/config/crd/v1/bases/velero.io_backups.yaml
   # renovate: datasource=github-tags depName=vmware-tanzu/velero
-  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.18.0/config/crd/v1/bases/velero.io_backupstoragelocations.yaml
+  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.19.0/config/crd/v1/bases/velero.io_backupstoragelocations.yaml
   # renovate: datasource=github-tags depName=vmware-tanzu/velero
-  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.18.0/config/crd/v1/bases/velero.io_deletebackuprequests.yaml
+  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.19.0/config/crd/v1/bases/velero.io_deletebackuprequests.yaml
   # renovate: datasource=github-tags depName=vmware-tanzu/velero
-  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.18.0/config/crd/v1/bases/velero.io_downloadrequests.yaml
+  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.19.0/config/crd/v1/bases/velero.io_downloadrequests.yaml
   # renovate: datasource=github-tags depName=vmware-tanzu/velero
-  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.18.0/config/crd/v1/bases/velero.io_podvolumebackups.yaml
+  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.19.0/config/crd/v1/bases/velero.io_podvolumebackups.yaml
   # renovate: datasource=github-tags depName=vmware-tanzu/velero
-  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.18.0/config/crd/v1/bases/velero.io_podvolumerestores.yaml
+  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.19.0/config/crd/v1/bases/velero.io_podvolumerestores.yaml
   # renovate: datasource=github-tags depName=vmware-tanzu/velero
-  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.18.0/config/crd/v1/bases/velero.io_restores.yaml
+  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.19.0/config/crd/v1/bases/velero.io_restores.yaml
   # renovate: datasource=github-tags depName=vmware-tanzu/velero
-  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.18.0/config/crd/v1/bases/velero.io_schedules.yaml
+  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.19.0/config/crd/v1/bases/velero.io_schedules.yaml
   # renovate: datasource=github-tags depName=vmware-tanzu/velero
-  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.18.0/config/crd/v1/bases/velero.io_serverstatusrequests.yaml
+  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.19.0/config/crd/v1/bases/velero.io_serverstatusrequests.yaml
   # renovate: datasource=github-tags depName=vmware-tanzu/velero
-  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.18.0/config/crd/v1/bases/velero.io_volumesnapshotlocations.yaml
+  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.19.0/config/crd/v1/bases/velero.io_volumesnapshotlocations.yaml
   # renovate: datasource=github-tags depName=vmware-tanzu/velero
-  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.18.0/config/crd/v2alpha1/bases/velero.io_datadownloads.yaml
+  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.19.0/config/crd/v2alpha1/bases/velero.io_datadownloads.yaml
   # renovate: datasource=github-tags depName=vmware-tanzu/velero
-  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.18.0/config/crd/v2alpha1/bases/velero.io_datauploads.yaml
+  - https://raw.githubusercontent.com/vmware-tanzu/velero/v1.19.0/config/crd/v2alpha1/bases/velero.io_datauploads.yaml
 
   # Prometheus Operator
   # renovate: datasource=github-tags depName=prometheus-community/helm-charts versioning=regex:^kube-prometheus-stack-(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$
-  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-92.11.0/charts/kube-prometheus-stack/charts/crds/crds/crd-alertmanagerconfigs.yaml
+  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-96.9.1/charts/kube-prometheus-stack/charts/crds/crds/crd-alertmanagerconfigs.yaml
   # renovate: datasource=github-tags depName=prometheus-community/helm-charts versioning=regex:^kube-prometheus-stack-(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$
-  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-92.11.0/charts/kube-prometheus-stack/charts/crds/crds/crd-alertmanagers.yaml
+  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-96.9.1/charts/kube-prometheus-stack/charts/crds/crds/crd-alertmanagers.yaml
   # renovate: datasource=github-tags depName=prometheus-community/helm-charts versioning=regex:^kube-prometheus-stack-(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$
-  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-92.11.0/charts/kube-prometheus-stack/charts/crds/crds/crd-podmonitors.yaml
+  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-96.9.1/charts/kube-prometheus-stack/charts/crds/crds/crd-podmonitors.yaml
   # renovate: datasource=github-tags depName=prometheus-community/helm-charts versioning=regex:^kube-prometheus-stack-(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$
-  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-92.11.0/charts/kube-prometheus-stack/charts/crds/crds/crd-probes.yaml
+  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-96.9.1/charts/kube-prometheus-stack/charts/crds/crds/crd-probes.yaml
   # renovate: datasource=github-tags depName=prometheus-community/helm-charts versioning=regex:^kube-prometheus-stack-(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$
-  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-92.11.0/charts/kube-prometheus-stack/charts/crds/crds/crd-prometheusagents.yaml
+  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-96.9.1/charts/kube-prometheus-stack/charts/crds/crds/crd-prometheusagents.yaml
   # renovate: datasource=github-tags depName=prometheus-community/helm-charts versioning=regex:^kube-prometheus-stack-(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$
-  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-92.11.0/charts/kube-prometheus-stack/charts/crds/crds/crd-prometheuses.yaml
+  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-96.9.1/charts/kube-prometheus-stack/charts/crds/crds/crd-prometheuses.yaml
   # renovate: datasource=github-tags depName=prometheus-community/helm-charts versioning=regex:^kube-prometheus-stack-(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$
-  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-92.11.0/charts/kube-prometheus-stack/charts/crds/crds/crd-prometheusrules.yaml
+  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-96.9.1/charts/kube-prometheus-stack/charts/crds/crds/crd-prometheusrules.yaml
   # renovate: datasource=github-tags depName=prometheus-community/helm-charts versioning=regex:^kube-prometheus-stack-(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$
-  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-92.11.0/charts/kube-prometheus-stack/charts/crds/crds/crd-scrapeconfigs.yaml
+  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-96.9.1/charts/kube-prometheus-stack/charts/crds/crds/crd-scrapeconfigs.yaml
   # renovate: datasource=github-tags depName=prometheus-community/helm-charts versioning=regex:^kube-prometheus-stack-(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$
-  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-92.11.0/charts/kube-prometheus-stack/charts/crds/crds/crd-servicemonitors.yaml
+  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-96.9.1/charts/kube-prometheus-stack/charts/crds/crds/crd-servicemonitors.yaml
   # renovate: datasource=github-tags depName=prometheus-community/helm-charts versioning=regex:^kube-prometheus-stack-(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$
-  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-92.11.0/charts/kube-prometheus-stack/charts/crds/crds/crd-thanosrulers.yaml
+  - https://raw.githubusercontent.com/prometheus-community/helm-charts/kube-prometheus-stack-96.9.1/charts/kube-prometheus-stack/charts/crds/crds/crd-thanosrulers.yaml
