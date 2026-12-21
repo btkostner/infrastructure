@@ -1,0 +1,167 @@
+{
+  "uid": "tetragon",
+  "title": "Tetragon",
+  "description": "Recent process executions and the health of Tetragon's event pipeline.",
+  "tags": ["security", "tetragon"],
+  "schemaVersion": 41,
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "refresh": "30s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Agent coverage",
+      "description": "Agents whose metrics endpoint responds compared with the number of nodes where Kubernetes expects a Tetragon agent.",
+      "datasource": { "type": "prometheus", "uid": "PAE45454D0EDB9216" },
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 4 },
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "expr": "sum(up{namespace=\"monitoring\",job=\"tetragon\"})",
+          "legendFormat": "Reachable",
+          "instant": true,
+          "range": false
+        },
+        {
+          "refId": "B",
+          "editorMode": "code",
+          "expr": "max(kube_daemonset_status_desired_number_scheduled{namespace=\"monitoring\",daemonset=\"tetragon\"})",
+          "legendFormat": "Expected",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Operator metrics scrape",
+      "description": "Up when all discovered operator metrics targets respond; no data when none are discovered.",
+      "datasource": { "type": "prometheus", "uid": "PAE45454D0EDB9216" },
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 4 },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "Down", "color": "red" },
+                "1": { "text": "Up", "color": "green" }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "expr": "min(up{namespace=\"monitoring\",job=\"tetragon-operator-metrics\"})",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "logs",
+      "title": "Recent process executions",
+      "description": "Up to 250 executions in the selected time range, newest first. Each line shows the node, pod (if known), PID, and executable path. Command arguments are not displayed.",
+      "datasource": { "type": "loki", "uid": "P8E80F9AEF21F6940" },
+      "gridPos": { "x": 0, "y": 4, "w": 24, "h": 14 },
+      "options": {
+        "dedupStrategy": "none",
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "expr": "{namespace=\"monitoring\",app=\"tetragon\",container=\"export-stdout\"} |= `\"process_exec\":` | json exec_node=\"node_name\", exec_namespace=\"process_exec.process.pod.namespace\", exec_pod=\"process_exec.process.pod.name\", exec_pid=\"process_exec.process.pid\", exec_binary=\"process_exec.process.binary\" | __error__=\"\" | exec_binary!=\"\" | line_format `{{.exec_node}} | {{if .exec_namespace}}{{.exec_namespace}}/{{.exec_pod}}{{else}}No pod{{end}} | PID {{.exec_pid}} | {{.exec_binary}}`",
+          "maxLines": 250,
+          "queryType": "range",
+          "direction": "backward"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Agent-reported executions by node",
+      "description": "Process execution events per second, averaged over five minutes.",
+      "datasource": { "type": "prometheus", "uid": "PAE45454D0EDB9216" },
+      "gridPos": { "x": 0, "y": 18, "w": 12, "h": 9 },
+      "fieldConfig": {
+        "defaults": { "min": 0, "unit": "ops" },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "expr": "sum by (node) (rate(tetragon_events_total{namespace=\"monitoring\",job=\"tetragon\",event_type=\"PROCESS_EXEC\"}[5m]))",
+          "legendFormat": "{{node}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Event losses and export failures",
+      "description": "Per-second rates across all agents, averaged over five minutes. Nonzero values indicate events the pipeline lost, rate-limited, or could not export.",
+      "datasource": { "type": "prometheus", "uid": "PAE45454D0EDB9216" },
+      "gridPos": { "x": 12, "y": 18, "w": 12, "h": 9 },
+      "fieldConfig": {
+        "defaults": { "min": 0, "unit": "ops" },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "expr": "sum(rate(tetragon_observer_ringbuf_events_lost_total{namespace=\"monitoring\",job=\"tetragon\"}[5m]))",
+          "legendFormat": "Kernel ring buffer losses",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "editorMode": "code",
+          "expr": "sum(rate(tetragon_observer_ringbuf_queue_events_lost_total{namespace=\"monitoring\",job=\"tetragon\"}[5m]))",
+          "legendFormat": "Userspace queue losses",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "editorMode": "code",
+          "expr": "sum(rate(tetragon_export_ratelimit_events_dropped_total{namespace=\"monitoring\",job=\"tetragon\"}[5m]))",
+          "legendFormat": "Rate-limited drops",
+          "range": true
+        },
+        {
+          "refId": "D",
+          "editorMode": "code",
+          "expr": "sum(rate(tetragon_events_export_failed_total{namespace=\"monitoring\",job=\"tetragon\"}[5m]))",
+          "legendFormat": "Export failures",
+          "range": true
+        }
+      ]
+    }
+  ]
+}
