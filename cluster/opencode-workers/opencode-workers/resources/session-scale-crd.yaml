@@ -1,0 +1,67 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: sessionscales.sessions.btkostner.network
+spec:
+  group: sessions.btkostner.network
+  scope: Namespaced
+  names:
+    plural: sessionscales
+    singular: sessionscale
+    kind: SessionScale
+    shortNames:
+      - sscl
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+        scale:
+          specReplicasPath: .spec.replicas
+          statusReplicasPath: .status.replicas
+          labelSelectorPath: .status.selector
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required:
+                - selector
+              properties:
+                replicas:
+                  type: integer
+                  format: int32
+                  minimum: 0
+                  maximum: 1
+                  default: 0
+                selector:
+                  type: string
+                  minLength: 1
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: selector is immutable
+            status:
+              type: object
+              required:
+                - selector
+              properties:
+                replicas:
+                  type: integer
+                  format: int32
+                  minimum: 0
+                  maximum: 1
+                  default: 0
+                selector:
+                  type: string
+                  minLength: 1
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: selector is immutable

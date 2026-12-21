@@ -1,0 +1,96 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: opencode-coordinator
+rules:
+  - apiGroups:
+      - sessions.btkostner.network
+    resources:
+      - sessionscales
+    verbs:
+      - get
+      - create
+      - delete
+  - apiGroups:
+      - sessions.btkostner.network
+    resources:
+      - sessionscales/scale
+    verbs:
+      - get
+  - apiGroups:
+      - sessions.btkostner.network
+    resources:
+      - sessionscales/status
+    verbs:
+      - patch
+  - apiGroups:
+      - keda.sh
+    resources:
+      - scaledobjects
+    verbs:
+      - get
+      - create
+      - patch
+      - delete
+  - apiGroups:
+      - extensions.agents.x-k8s.io
+    resources:
+      - sandboxclaims
+    verbs:
+      - get
+      - create
+      - patch
+      - delete
+  - apiGroups:
+      - agents.x-k8s.io
+    resources:
+      - sandboxes
+    verbs:
+      - get
+      - update
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: opencode-coordinator
+subjects:
+  - kind: ServiceAccount
+    name: opencode-coordinator
+    namespace: developer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: opencode-coordinator
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: opencode-worker-scale
+rules:
+  - apiGroups:
+      - sessions.btkostner.network
+    resources:
+      - sessionscales/scale
+    verbs:
+      - get
+      - patch
+      - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: opencode-worker-scale
+subjects:
+  - kind: ServiceAccount
+    name: keda-operator
+    namespace: keda
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: opencode-worker-scale

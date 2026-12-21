@@ -8,6 +8,7 @@ namespace: developer
 resources:
   - ./resources/deployment.yaml
   - ./resources/http-route.yaml
+  - ./resources/http-route-legacy.yaml
   - ./resources/pvc-data.yaml
   - ./resources/secret-config.yaml
   - ./resources/service.yaml

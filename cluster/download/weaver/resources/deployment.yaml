@@ -45,11 +45,11 @@ spec:
           resources:
             requests:
               cpu: 100m
-              ephemeral-storage: 100Gi
+              ephemeral-storage: 250Gi
               memory: 8G
             limits:
               cpu: "4"
-              ephemeral-storage: 100Gi
+              ephemeral-storage: 250Gi
               memory: 18G
           env:
             - name: PUID
@@ -91,7 +91,7 @@ spec:
             claimName: weaver-config
         - name: intermediate
           emptyDir:
-            sizeLimit: 100Gi
+            sizeLimit: 250Gi
         - name: media
           persistentVolumeClaim:
             claimName: weaver-media

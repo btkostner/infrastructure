@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opencode-pilot-config
+data:
+  projects.json: |
+    {"/workspace/project":"https://github.com/btkostner/infrastructure.git"}
