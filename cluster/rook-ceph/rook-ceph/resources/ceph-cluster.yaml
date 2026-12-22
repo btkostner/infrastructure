@@ -5,9 +5,6 @@ metadata:
   namespace: rook-ceph
 spec:
   cephConfig:
-    mgr:
-      # Ceph 21.2.0 leaks cached Python objects (ceph/ceph#73338).
-      mgr_map_cache_enabled: "false"
     global:
       mon_target_pg_per_osd: "100"
       mon_max_pg_per_osd: "250"
