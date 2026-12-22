@@ -4,7 +4,7 @@ This cluster uses [Rook Ceph](https://rook.io) to provide distributed storage ac
 
 ## Ceph Cluster
 
-The Ceph cluster runs `quay.io/ceph/ceph:v21.2.0` (Umbrella) and is deployed via the `rook-ceph` Helm chart (v1.21.3) in the `rook-ceph` namespace. It uses all available nodes and devices automatically.
+The Ceph cluster runs `quay.io/ceph/ceph:v21.2.1` (Umbrella) and is deployed via the `rook-ceph` Helm chart (v1.21.5) in the `rook-ceph` namespace. Each manager has a 4 GiB memory limit.
 
 | Component      | Count              | Resources                |
 | -------------- | ------------------ | ------------------------ |
@@ -23,7 +23,9 @@ Key features enabled:
 
 The Ceph cluster data directory is stored at `/var/lib/rook` on each node.
 
-Global `mon_target_pg_per_osd: "100"` and `mon_max_pg_per_osd: "250"` preserve the pre-Umbrella placement group targets instead of adopting Umbrella's increased defaults. The toolbox uses the matching Ceph v21.2.0 client image while retaining its existing Deployment identity and upstream configuration/keyring watcher.
+Global `mon_target_pg_per_osd: "100"` and `mon_max_pg_per_osd: "250"` preserve the pre-Umbrella placement group targets instead of adopting Umbrella's increased defaults.
+
+Argo CD updates the toolbox but ignores `CephCluster.spec.cephVersion`. After the storage checks pass, set the live cluster image to the same version as the toolbox. Check `ceph versions` for each daemon type before declaring the upgrade complete.
 
 The existing CSI `keyType: aes`, daemon and CSI key generation 2, and allowed ciphers `aes,aes256k` remain unchanged. AES key/cipher changes are deferred until Talos provides a newer kernel than 6.18; this Ceph upgrade does not change the kernel or rotate keys.
 
