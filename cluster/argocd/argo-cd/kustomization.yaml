@@ -17,3 +17,16 @@ patches:
   - path: ./overlays/config-argocd-cm.yaml
   - path: ./overlays/config-argocd-cmd-params-cm.yaml
   - path: ./overlays/config-argocd-rbac-cm.yaml
+
+replacements:
+  - sourceValue: IfNotPresent
+    targets:
+      - select:
+          kind: Deployment|StatefulSet
+        fieldPaths:
+          - spec.template.spec.containers.*.imagePullPolicy
+      - select:
+          kind: Deployment
+          name: argocd-dex-server
+        fieldPaths:
+          - spec.template.spec.initContainers.[name=copyutil].imagePullPolicy
