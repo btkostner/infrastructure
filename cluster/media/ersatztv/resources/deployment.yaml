@@ -21,7 +21,7 @@ spec:
       containers:
         - name: ersatztv
           image: docker.io/ersatztv/legacy:v26.14.0
-          imagePullPolicy: Always
+          imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8409
               name: http

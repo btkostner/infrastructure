@@ -21,7 +21,7 @@ spec:
       containers:
         - name: tautulli
           image: ghcr.io/tautulli/tautulli:v2.19.1
-          imagePullPolicy: Always
+          imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8181
               name: http
