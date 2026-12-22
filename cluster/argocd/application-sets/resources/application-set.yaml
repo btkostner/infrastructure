@@ -107,7 +107,6 @@ spec:
             - /spec/postgresUID
             - /spec/postgresql/parameters
             - /spec/postgresql/syncReplicaElectionConstraint
-            - /spec/primaryUpdateMethod
             - /spec/primaryUpdateStrategy
             - /spec/probes
             - /spec/replicationSlots
