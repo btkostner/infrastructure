@@ -26,3 +26,19 @@ spec:
         key: AWS_SECRET_ACCESS_KEY
     wal:
       compression: gzip
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: opencode-sessions-db-daily
+  namespace: opencode-workers
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  schedule: "0 20 3 * * *"
+  backupOwnerReference: self
+  cluster:
+    name: opencode-sessions-db
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io

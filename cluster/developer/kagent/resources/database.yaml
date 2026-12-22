@@ -7,6 +7,12 @@ metadata:
     argocd.argoproj.io/sync-wave: "-1"
 spec:
   instances: 3
+  primaryUpdateMethod: switchover
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: kagent-database-backup
   imageName: ghcr.io/cloudnative-pg/postgresql:18.6-standard-trixie
   storage:
     storageClass: ceph-safe-block

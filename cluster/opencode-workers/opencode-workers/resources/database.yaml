@@ -4,6 +4,12 @@ metadata:
   name: opencode-sessions-db
 spec:
   instances: 3
+  primaryUpdateMethod: switchover
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: opencode-sessions-db-backup
   affinity:
     enablePodAntiAffinity: true
     topologyKey: kubernetes.io/hostname

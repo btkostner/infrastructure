@@ -13,6 +13,7 @@ metadata:
   name: immich-database-backup
   namespace: media
 spec:
+  retentionPolicy: 14d
   configuration:
     destinationPath: s3://immich-database-backup/
     endpointURL: http://rook-ceph-rgw-safe-object-store.rook-ceph.svc:80
@@ -25,3 +26,19 @@ spec:
         key: AWS_SECRET_ACCESS_KEY
     wal:
       compression: gzip
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: immich-database-daily
+  namespace: media
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  schedule: "0 40 3 * * *"
+  backupOwnerReference: self
+  cluster:
+    name: immich-database
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io

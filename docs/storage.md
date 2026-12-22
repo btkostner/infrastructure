@@ -123,18 +123,17 @@ migration; consumers should move to `btkostner.network/local-storage` and the
 legacy label should be removed from `talconfig.yaml` once nothing references
 it.
 
-The CloudNativePG operator (`cluster/cnpg-system/cnpg/`) manages per-cluster
-`Cluster` resources; `immich-database`
-(`cluster/media/immich/resources/database.yaml`) is currently the only one
-and uses `local-path` for its storage instead of Ceph RBD, relying on
-PostgreSQL streaming replication (`instances: 3`,
-`podAntiAffinityType: required` across `kubernetes.io/hostname`) for
-availability instead of storage-layer replication. Losing a node's local
-volume does not strand the cluster: the operator reseeds the lost instance
-from a surviving primary via `pg_basebackup`. Backups and WAL archiving go
-through the Barman Cloud CNPG-I plugin
-(`cluster/cnpg-system/plugin-barman-cloud/`) to the `safe-object-store` Ceph
-RGW, using the same `ObjectBucketClaim` pattern as Loki and Mimir.
+CloudNativePG runs three instances of each database on separate nodes.
+`immich-database` uses `local-path`. If a local volume is lost, a replacement
+instance can copy data from the primary with `pg_basebackup`.
+`kagent-database` and `opencode-sessions-db` use `ceph-safe-block`.
+Rolling updates switch the primary to an updated replica. Clients must
+reconnect after a switchover.
+
+The Barman Cloud plugin sends daily base backups and continuous WAL archives
+to a separate bucket per database on `safe-object-store`. The recovery window
+is 14 days once enough backups exist. These buckets share the Ceph cluster
+with the RBD volumes and do not protect against loss of the entire cluster.
 
 ## NFS Storage
 
