@@ -15,7 +15,7 @@ spec:
       bluestore_slow_ops_warn_threshold: "10"
       bluestore_slow_ops_warn_lifetime: "86400"
   cephVersion:
-    image: quay.io/ceph/ceph:v21.2.0
+    image: quay.io/ceph/ceph:v21.2.1
   continueUpgradeAfterChecksEvenIfNotHealthy: false
   security:
     cephx:

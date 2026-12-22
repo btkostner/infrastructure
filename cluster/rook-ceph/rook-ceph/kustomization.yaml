@@ -33,7 +33,7 @@ patches:
     patch: |-
       - op: replace
         path: /spec/template/spec/containers/0/image
-        value: quay.io/ceph/ceph:v21.2.0
+        value: quay.io/ceph/ceph:v21.2.1
 
 resources:
   - https://github.com/rook/rook/raw/v1.20.9/deploy/examples/toolbox-operator-image.yaml
