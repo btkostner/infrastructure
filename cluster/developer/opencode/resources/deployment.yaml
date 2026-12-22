@@ -25,8 +25,8 @@ spec:
         fsGroup: 1001
       containers:
         - name: opencode
-          image: ghcr.io/btkostner/opencode:2.4.5
-          imagePullPolicy: Always
+          image: ghcr.io/btkostner/opencode:2.4.5@sha256:99d685c1886d46a210c9a1b0d352dc5dce3fc7ce71b449f51610ffbe21e075a2
+          imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 4096
               name: http

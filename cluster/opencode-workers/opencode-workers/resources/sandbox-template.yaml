@@ -21,7 +21,7 @@ spec:
       containers:
         - name: worker
           image: ghcr.io/btkostner/opencode-sessions-worker:sha-7ec4e24981998a51f37d8bd6c49f37cc2458afb9
-          imagePullPolicy: Always
+          imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

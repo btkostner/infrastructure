@@ -27,8 +27,8 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: seed-catalog
-          image: ghcr.io/btkostner/opencode:2.4.5
-          imagePullPolicy: Always
+          image: ghcr.io/btkostner/opencode:2.4.5@sha256:99d685c1886d46a210c9a1b0d352dc5dce3fc7ce71b449f51610ffbe21e075a2
+          imagePullPolicy: IfNotPresent
           command:
             - sh
             - -ec
@@ -50,8 +50,8 @@ spec:
               mountPath: /catalog
       containers:
         - name: front
-          image: ghcr.io/btkostner/opencode:2.4.5
-          imagePullPolicy: Always
+          image: ghcr.io/btkostner/opencode:2.4.5@sha256:99d685c1886d46a210c9a1b0d352dc5dce3fc7ce71b449f51610ffbe21e075a2
+          imagePullPolicy: IfNotPresent
           workingDir: /workspace/project
           securityContext:
             allowPrivilegeEscalation: false
@@ -120,7 +120,7 @@ spec:
               readOnly: true
         - name: project-catalog
           image: ghcr.io/btkostner/opencode-sessions-coordinator:sha-2d0729537226eff857b409a167f465e6de10726e
-          imagePullPolicy: Always
+          imagePullPolicy: IfNotPresent
           args: [project-catalog]
           securityContext:
             allowPrivilegeEscalation: false
