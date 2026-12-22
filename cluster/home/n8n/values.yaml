@@ -6,7 +6,8 @@ config:
     maxCount: 10_000
 
 image:
-  pullPolicy: Always
+  repository: n8nio/n8n
+  pullPolicy: IfNotPresent
   tag: 1.68.0
 
 replicaCount: 1
