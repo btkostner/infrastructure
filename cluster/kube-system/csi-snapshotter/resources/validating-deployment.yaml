@@ -23,7 +23,7 @@ spec:
       serviceAccountName: csi-snapshot-webhook
       containers:
         - name: snapshot-validation
-          image: registry.k8s.io/sig-storage/snapshot-validation-webhook:v8.0.1
+          image: registry.k8s.io/sig-storage/snapshot-validation-webhook:v8.1.1
           imagePullPolicy: IfNotPresent
           args:
             - --tls-cert-file=/etc/snapshot-validation-webhook/certs/tls.crt
