@@ -29,9 +29,13 @@
     },
     {
       "customType": "regex",
-      "description": "Docker image tags",
-      "managerFilePatterns": ["/.*y[a]?ml$/"],
-      "matchStrings": ["image: (?<depName>.*?):(?<currentValue>.*?)"],
+      "description": "Local-path helper image in ConfigMap",
+      "managerFilePatterns": [
+        "/^cluster\\/kube-system\\/local-path-provisioner\\/resources\\/configmap\\.yaml$/"
+      ],
+      "matchStrings": [
+        "image: (?<depName>docker\\.io/library/busybox):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]+)"
+      ],
       "datasourceTemplate": "docker"
     },
     {

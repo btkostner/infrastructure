@@ -48,6 +48,7 @@ falcosidekick:
     user: ""
     existingSecret: falcosidekick-ui-credentials
     image:
+      repository: falcosecurity/falcosidekick-ui
       # The chart's default UI image does not reliably enforce authentication.
       tag: "2.3.1"
     redis:

@@ -1,4 +1,5 @@
 image:
+  repository: docker.io/velero/velero
   tag: v1.19.0
 kubectl:
   image:

@@ -19,6 +19,11 @@
     ":timezone(America/Phoenix)"
   ],
   "labels": ["dependencies"],
+  "kubernetes": {
+    "managerFilePatterns": [
+      "/^cluster\\/[^/]+\\/[^/]+\\/resources\\/.*\\.ya?ml$/"
+    ]
+  },
   "lockFileMaintenance": {
     "enabled": true
   },
