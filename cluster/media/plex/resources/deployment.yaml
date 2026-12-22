@@ -43,12 +43,14 @@ spec:
           resources:
             requests:
               cpu: 2000m
+              ephemeral-storage: 18Gi
               gpu.intel.com/i915: 1
               memory: 2Gi
             limits:
               cpu: 7000m
+              ephemeral-storage: 24Gi
               gpu.intel.com/i915: 1
-              memory: 24Gi
+              memory: 8Gi
           env:
             - name: ADVERTISE_IP
               value: "https://abraxis.tv:443/"
@@ -79,5 +81,4 @@ spec:
             claimName: plex-media
         - name: transcode
           emptyDir:
-            medium: Memory
             sizeLimit: 18Gi
