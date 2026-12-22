@@ -85,6 +85,10 @@ headlessService: true
 
 imageRenderer:
   enabled: true
+  image:
+    repository: grafana/grafana-image-renderer
+    tag: v5.12.10@sha256:a7970b826f6e477461e02bf5463d92634e9ad27d525e4e50296978a2e592d2d7
+    pullPolicy: IfNotPresent
   replicas: 1
   resources:
     requests:

@@ -49,6 +49,9 @@ gateway:
   nginx:
     config:
       enableIPv6: false
+    image:
+      repository: nginxinc/nginx-unprivileged
+      tag: 1.29.5-alpine@sha256:601c823234c474696ded03d619e67f1e59538802731543099c691aea67e4a553
   replicas: 2
   resources:
     limits:

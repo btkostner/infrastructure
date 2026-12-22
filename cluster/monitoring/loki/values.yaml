@@ -96,6 +96,9 @@ gateway:
     minReplicas: 2
     maxReplicas: 3
   enabled: true
+  image:
+    repository: nginxinc/nginx-unprivileged
+    tag: 1.29.5-alpine@sha256:601c823234c474696ded03d619e67f1e59538802731543099c691aea67e4a553
   nginxConfig:
     enableIPv6: false
   replicas: 2
@@ -344,6 +347,11 @@ ruler:
 
 singleBinary:
   replicas: 0
+
+test:
+  image:
+    repository: grafana/loki-helm-test
+    tag: 3.7.11
 
 write:
   replicas: 0
