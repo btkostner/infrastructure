@@ -15,7 +15,7 @@ This cluster consists of 4 Intel Nucs running [Talos Linux](https://www.talos.de
 ## Features
 
 - [Talos Linux](https://www.talos.dev) cluster with NVMe as a boot drive and SSD for data
-- [Argo CD autopilot](https://argocd-autopilot.readthedocs.io/en/stable/) for cluster bootstrapping
+- [Argo CD](https://argo-cd.readthedocs.io/) for GitOps reconciliation after [cluster bootstrap](./docs/provisioning.md)
 - [Cilium](https://cilium.io) as a kube proxy replacement and sidecar-less networking
 - [Rook Ceph](https://rook.io) for stateful replicated storage for all nodes
 - [Velero](https://velero.io) for offsite cluster backup

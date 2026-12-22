@@ -1,61 +1,90 @@
 # Provisioning
 
-This page goes over how to setup a whole new cluster. Starting with basic networking setup, Talos configuration generating and applying, and Argo CD bootstrapping.
+On a **fresh cluster**, install Talos, bootstrap etcd once, seed 1Password Connect and run `provision/core/install.sh`. The script installs networking and Argo CD, then creates **one** root Application. After that, change the cluster through Git, not by rerunning the installer.
 
-My home cluster is made up of 4x Intel 11th gen i5 NUCs with 32 GB of ram, an NVMe boot drive, and a 1TB SSD for Ceph. All of the nodes are nearly identical to make things easier, though this isn't a hard requirement. The main reason I chose this configuration is for it's low power usage, small space, and Intel Xe graphics.
+Run the commands from the repository root using Bash, `talhelper`, `talosctl`, the 1Password CLI (`op`), `kubectl`, Kustomize, Helm, and [Mike Farah's `yq` v4](https://github.com/mikefarah/yq). Use the revision intended for deployment: Argo CD reads the public GitHub repository's default branch, not your working tree.
 
-I also have a PiKVM setup connected to a TESmart 4K 16 Ports HDMI KVM Switch. This allows easy bios control and booting of images. This makes it infinitely easier to install Talos on a cluster.
+## Prepare the nodes
 
-## Node Setup
+Review `provision/talos/talconfig.yaml` before writing any disks. The three control planes are `nuc-1` through `nuc-3` (`192.168.3.11`–`.13`), and `nuc-4` and `nuc-5` are workers (`.14` and `.15`). Reserve those addresses with DHCP, check the install disk **on each node**, and make sure the network supports the configured MTU. Keep firmware current, especially on the Crucial MX500 SSDs used for Ceph.
 
-Node setup is mostly ensuring all of the hardware is working and has up to date firmware. This is especially important for my Crucial MX500 SSDs as older versions can randomly disconnect and cause Ceph to go into an unhealthy state.
+Make `talos.btkostner.network` resolve to the control planes from the provisioning host, independently of cluster DNS. The Kubernetes endpoint is `https://talos.btkostner.network:6443`. Boot the nodes into maintenance mode using the Talos ISO matching `talosVersion`. Plan for at least three schedulable nodes after Cilium starts. Argo CD's HA replicas require them.
 
-Once all of the hardware is confirmed working, I set a static IP for the node. This starts at `192.168.3.11` and continue for each node. Talos will set a virtual IP at `192.168.3.10` for the control plane nodes.
+## Generate and apply Talos configuration
 
-One important thing to note is I use `cluster.btkostner.network` to point to my cluster virtual IP of `192.168.3.10`. Yes this is a local address so it will only resolve correctly in my network, but that should be fine.
-
-## Generating Talos Configuration
-
-Talos configuration resides in the `provision/talos/` directory. It includes a folder of configuration patches as well as a `generate.sh` script to run the needed `talosctl` commands.
-
-If you plan to run this for your own cluster, ensure all of the patches in `provision/talos/patches` are relevant to you.
-
-Once you are ready, you can run the `generate.sh` script. This will generate your `controlplane.yaml`, `talosconfig`, and `worker.yaml` files. Ensure you back these files.
-
-## Installing Talos
-
-For installing Talos, I grab the latest Talos ISO from GitHub, upload it to my PiKVM, and boot the node into it. This pulls up the Talos instance in bootstrap status. I then run this command for the node:
+Sign in to 1Password and retrieve the saved cluster secrets. For a completely new cluster identity, use `talhelper gensecret > talsecret.yaml` **instead** of `op read` and back up the result securely. Never regenerate secrets for an existing cluster.
 
 ```sh
-talosctl apply --file ./controlplane.yaml --nodes "192.168.3.11" --insecure
+cd provision/talos
+umask 077
+test -s talsecret.yaml || op read 'op://Infrastructure/Talos Secrets/secrets.yaml' > talsecret.yaml
+talhelper genconfig
+talhelper gencommand apply --extra-flags=--insecure
 ```
 
-This sets up the control node. Then run this command to bootstrap the cluster:
+The last command **prints** the per-node `talosctl apply-config` commands. Review and run each printed command from this directory, only against unconfigured nodes in maintenance mode. Each uses its own `clusterconfig/btkostner.network-nuc-*.yaml`. Protect these files and the generated `clusterconfig/talosconfig`.
+
+Once the control planes have rebooted into their installed configurations, bootstrap etcd **once on one control plane**. Wait for the Kubernetes API to start before fetching the kubeconfig:
 
 ```sh
-talosctl bootstrap --nodes "192.168.3.11"
+export TALOSCONFIG="$PWD/clusterconfig/talosconfig"
+talosctl bootstrap --nodes 192.168.3.11
+talosctl kubeconfig --nodes 192.168.3.11 --force-context-name admin@btkostner
+cd ../..
+kubectl --context admin@btkostner cluster-info
+kubectl --context admin@btkostner get nodes
 ```
 
-This does the initial Kubernetes resource creation and what not. At this point, `192.168.3.10` should point to the control plane node.
+Verify the context points to the fresh cluster before proceeding. Both install scripts target `admin@btkostner`. Nodes can be `NotReady` at this point: Talos disables the default CNI and kube-proxy and exposes the API locally through KubePrism on port `7445`. Do not wait for pod networking before installing Cilium.
 
-At this point, I can run the same `talosctl apply` command for all of the other control nodes. Then I apply the worker configuration with:
+## Installing 1Password authentication
+
+Check the account and item references in `provision/1password/install.sh`. It **reads** the existing `Infrastructure/1Password Connect` token and credentials file; it does not provision a Connect account or create a vault item. Run it once to create the `external-secrets` namespace and `op-credentials` Secret. Use a private temporary directory because the script writes both values to its working directory:
 
 ```sh
-talosctl apply --file ./worker.yaml --nodes "192.168.3.14" --insecure
+(
+  set -e
+  installer="$PWD/provision/1password/install.sh"
+  work="$(mktemp -d)"
+  trap 'rm -rf "$work"' EXIT
+  cd "$work"
+  "$installer"
+)
 ```
 
-With all of that done, there is now a fresh Kubernetes cluster. Note that because the default CNI is not installed, none of the node networking will work _and_ every Kubernetes node will have a taint on it. They will also reboot every 10 minutes until the Cilium CNI is installed.
+Argo CD will install Connect and External Secrets Operator. The public repository can be cloned before the `argocd-github` password is synced from the `Infrastructure` vault. A private fork would need repository credentials before handoff.
 
-Finally I run this command to generate the needed `kubectl` entry:
+## Install networking and hand off to Argo CD
+
+Preview and validate the actual bootstrap manifests without contacting Kubernetes. The render includes TLS secrets, so keep the output private:
 
 ```sh
-talosctl kubeconfig ~/.kube/config --nodes talos.btkostner.network --force
+set -o pipefail
+provision/core/install.sh --render | kubeconform -strict -ignore-missing-schemas -summary
 ```
 
-## Installing Core Resources
+For the live install, run:
 
-Once the Kubernetes cluster is up, we can start installing software on it. To simplify this process I just run the `provision/core/install.sh` script. This will install all of the resources in the `cluster/argocd` directory. Once this is ran initially, ArgoCD will take care of syncing all resources, so you should never need to run this provision core install script again.
+```sh
+provision/core/install.sh
+```
 
-## Bootstrapping 1Password credentials
+The installer renders the existing GitOps sources, then applies them in order:
 
-The last step of provisioning a cluster is setting up 1Password connect to handle secrets in Kubernetes. Luckily Argo will install the 1Password connect service and the external secrets operator, _but_ we have to add the required 1Password secret for your vault. To do this, I have an install script at `provision/1password/install.sh`. This will use the 1Password CLI to verify if the `1Password Connect` password exists in the 1Password vault (or create it if it doesn't), then copies the password to Kubernetes. If you are running it on your own, please verify the variables in the script before running. It makes heavy assumptions based on my own 1Password setup.
+1. Establish Gateway API CRDs from `cluster/crds`, then install Cilium from `cluster/kube-system/cilium`. Wait for the operator to install Cilium's BGP and load-balancer CRDs, and for the Cilium DaemonSet to roll out, before applying the BGP and pool resources.
+2. Create `argocd` from `cluster/namespaces.yaml`, establish the Argo CD CRDs and install the HA controllers and configuration from `cluster/argocd/argo-cd`. Wait for the repository server and both reconciliation controllers. GitOps supplies the HTTPRoute and ExternalSecret.
+3. Create the `application-sets` Application from that same render. **This is the handoff.** It syncs `cluster/argocd/application-sets`, which defines the `crds` and `namespaces` Applications (wave 0) and the `applications` ApplicationSet (wave 1).
+
+The ApplicationSet discovers `cluster/*/*/kustomization.yaml`, excluding its own directory. It brings Cilium and Argo CD under GitOps management along with the remaining workloads. There is no separate `cluster/core` overlay to maintain.
+
+## Verify reconciliation
+
+```sh
+kubectl --context admin@btkostner get nodes
+kubectl --context admin@btkostner -n argocd get applications.argoproj.io application-sets crds namespaces
+kubectl --context admin@btkostner -n argocd get applicationsets.argoproj.io applications
+kubectl --context admin@btkostner -n argocd get applications.argoproj.io
+kubectl --context admin@btkostner get clustersecretstore onepassword
+```
+
+Expect ready nodes, a `Synced` root, generated Applications including `cilium` and `argo-cd`, and eventually a ready `onepassword` store. The installer does not wait for every workload. If the root fails to sync, inspect `kubectl --context admin@btkostner -n argocd describe application application-sets` for repository or render errors. If a child reports a missing API, check its provider's sync and CRDs, then retry that Application in Argo CD once the dependency is ready.
