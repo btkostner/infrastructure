@@ -1,0 +1,28 @@
+apiVersion: objectbucket.io/v1alpha1
+kind: ObjectBucketClaim
+metadata:
+  name: opencode-sessions-db-backup
+  namespace: opencode-workers
+spec:
+  bucketName: opencode-sessions-db-backup
+  storageClassName: safe-ceph-object
+---
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: opencode-sessions-db-backup
+  namespace: opencode-workers
+spec:
+  retentionPolicy: 14d
+  configuration:
+    destinationPath: s3://opencode-sessions-db-backup/
+    endpointURL: http://rook-ceph-rgw-safe-object-store.rook-ceph.svc:80
+    s3Credentials:
+      accessKeyId:
+        name: opencode-sessions-db-backup
+        key: AWS_ACCESS_KEY_ID
+      secretAccessKey:
+        name: opencode-sessions-db-backup
+        key: AWS_SECRET_ACCESS_KEY
+    wal:
+      compression: gzip

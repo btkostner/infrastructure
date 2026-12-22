@@ -1,0 +1,28 @@
+apiVersion: objectbucket.io/v1alpha1
+kind: ObjectBucketClaim
+metadata:
+  name: kagent-database-backup
+  namespace: developer
+spec:
+  bucketName: kagent-database-backup
+  storageClassName: safe-ceph-object
+---
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: kagent-database-backup
+  namespace: developer
+spec:
+  retentionPolicy: 14d
+  configuration:
+    destinationPath: s3://kagent-database-backup/
+    endpointURL: http://rook-ceph-rgw-safe-object-store.rook-ceph.svc:80
+    s3Credentials:
+      accessKeyId:
+        name: kagent-database-backup
+        key: AWS_ACCESS_KEY_ID
+      secretAccessKey:
+        name: kagent-database-backup
+        key: AWS_SECRET_ACCESS_KEY
+    wal:
+      compression: gzip

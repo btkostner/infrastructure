@@ -3,7 +3,11 @@ kind: Cluster
 metadata:
   name: opencode-sessions-db
 spec:
-  instances: 1
+  instances: 3
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: kubernetes.io/hostname
+    podAntiAffinityType: required
   imageName: ghcr.io/cloudnative-pg/postgresql:18.6-standard-trixie
   storage:
     storageClass: ceph-safe-block

@@ -4,6 +4,7 @@ metadata:
   name: opencode-workers
 namespace: opencode-workers
 resources:
+  - resources/backup-bucket.yaml
   - resources/database.yaml
   - resources/session-scale-crd.yaml
   - resources/sandbox-template.yaml

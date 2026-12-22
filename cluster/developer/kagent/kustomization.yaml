@@ -25,6 +25,7 @@ helmCharts:
     valuesFile: ./values.yaml
 
 resources:
+  - ./resources/backup-bucket.yaml
   - ./resources/database.yaml
   - ./resources/http-route.yaml
   - ./resources/secret-openai.yaml
