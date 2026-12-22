@@ -44,7 +44,7 @@ spec:
       - name: pg_autoscaler
         enabled: true
       - name: rook
-        enabled: false
+        enabled: true
   monitoring:
     enabled: true
   removeOSDsIfOutAndSafeToRemove: true

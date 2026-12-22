@@ -85,7 +85,6 @@ spec:
             - /spec/disruptionManagement
             - /spec/disruptionManagement/managePodBudgets
             - /spec/healthCheck
-            - /spec/mgr
             - /spec/mon
             - /spec/monitoring
             - /spec/network/connections
