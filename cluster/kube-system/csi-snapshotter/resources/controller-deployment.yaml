@@ -8,7 +8,7 @@ spec:
   selector:
     matchLabels:
       app: csi-snapshot-controller
-  minReadySeconds: 15
+  minReadySeconds: 35
   strategy:
     rollingUpdate:
       maxSurge: 0
@@ -22,11 +22,12 @@ spec:
       serviceAccount: csi-snapshot-controller
       containers:
         - name: snapshot-controller
-          image: registry.k8s.io/sig-storage/snapshot-controller:v8.0.1
+          image: registry.k8s.io/sig-storage/snapshot-controller:v8.7.1
           imagePullPolicy: IfNotPresent
           args:
             - "--v=2"
             - "--leader-election=true"
+            - "--feature-gates=CSIVolumeGroupSnapshot=false"
           securityContext:
             capabilities:
               drop:
