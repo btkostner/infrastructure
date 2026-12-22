@@ -34,7 +34,7 @@ spec:
                   app: cloudflared
       containers:
         - name: cloudflared
-          image: docker.io/cloudflare/cloudflared:2026.10.2
+          image: docker.io/cloudflare/cloudflared:2026.12.2
           imagePullPolicy: IfNotPresent
           args:
             - tunnel
