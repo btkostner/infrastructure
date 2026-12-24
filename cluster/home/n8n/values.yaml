@@ -8,7 +8,7 @@ config:
 image:
   repository: n8nio/n8n
   pullPolicy: IfNotPresent
-  tag: 1.68.0
+  tag: 3.8.2
 
 replicaCount: 1
 
